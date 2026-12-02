@@ -1,0 +1,4 @@
+domain_path: C:\Users\way10\Documents\Codex\YECSTE_dualcore\tepsn\amp_workspace\amp_platform\export\amp_platform\sw\freertos_cpu0
+app_src_dir: D:\Xilinx\2025.1\Vitis\data\embeddedsw\lib\sw_apps\empty_application
+template: empty_application
+lang: c

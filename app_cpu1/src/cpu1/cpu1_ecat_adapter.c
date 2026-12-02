@@ -1,0 +1,177 @@
+#include "FreeRTOS.h"
+#include "task.h"
+#include "xil_printf.h"
+#include "amp_shared.h"
+#include "cpu1_ecat_snapshot.h"
+#include "cpu1_appl_io.h"
+#include "cpu1_control_runtime.h"
+#include "cpu1_params.h"
+#include "position_fifo.h"
+#include "ax58100hw.h"
+#include "esc.h"
+#include "ecatslv.h"
+#include <stdint.h>
+
+/* CPU1 EtherCAT adapter boundary. Real SSC symbols are linked in the next step. */
+extern unsigned short MainInit(void) __attribute__((weak));
+extern void MainLoop(void) __attribute__((weak));
+extern int LINE_Init(void) __attribute__((weak));
+extern unsigned char HW_Init(void) __attribute__((weak));
+extern void HW_StartInterrupts(void) __attribute__((weak));
+extern uint32_t amp_read_us(void) __attribute__((weak));
+extern volatile PositionFIFO *g_pPositionFIFO;
+extern u16 DeadZoneLength;
+extern Cpu1AlarmState g_alarm_status;
+extern volatile float g_outputThickness;
+extern volatile uint8_t g_stop_signal;
+extern volatile int32_t g_d_alarm_value;
+
+volatile uint16_t g_cpu1_al_status_code;
+
+static uint32_t cpu1_ecat_now_us(void)
+{
+    return amp_read_us ? amp_read_us() : 0U;
+}
+
+void cpu1_ecat_task(void *argument)
+{
+    (void)argument;
+    volatile AmpShared *shared = amp_shared();
+    volatile AmpSlot *slot = &shared->cpu[1];
+    volatile Cpu1ControlStatus *status = cpu1_status_snapshot();
+    uint32_t init_status = 0U;
+    uint32_t status_sequence = 0U;
+
+    if (LINE_Init) {
+        init_status |= (uint32_t)LINE_Init();
+    }
+    if (HW_Init) {
+        init_status |= (uint32_t)HW_Init();
+    }
+    if (MainInit) {
+        init_status |= ((uint32_t)MainInit() << 8);
+    }
+    if (HW_StartInterrupts) {
+        HW_StartInterrupts();
+    }
+    if (init_status != 0U)
+        xil_printf("[CPU1 ECAT] init failed: 0x%x\r\n", (unsigned)init_status);
+    slot->ecat_init = init_status == 0U ? AMP_MAGIC : init_status;
+    slot->ecat_cycles = 0U;
+    slot->ecat_last_us = 0U;
+    slot->ecat_max_us = 0U;
+    slot->ecat_stage = 0U;
+    status->version = CPU1_SNAPSHOT_VERSION;
+    status->sequence = 0U;
+    status->ecat_state = slot->ecat_init;
+    status->alarm_bits = 0U;
+    status->speed_milli = 0U;
+    status->output_thickness_um = 0U;
+    status->primary_speed_milli = 0U;
+    status->secondary_speed_milli = 0U;
+    status->thickness_raw = 0U;
+    status->position_mm = 0U;
+    status->sample_sequence = 0U;
+    status->pdo_valid = 0U;
+    status->calibration_position_mm = 0U;
+    status->calibration_sample_sequence = 0U;
+    status->active_deadzone_mm = 0U;
+    status->fifo_deadzone_passed = 0U;
+    status->d_alarm_value = 0;
+    status->ecat_cycles = 0U;
+    status->ecat_max_us = 0U;
+    *cpu1_status_guard() = 0U;
+    amp_barrier();
+    amp_barrier();
+
+    TickType_t last = xTaskGetTickCount();
+    uint16_t applied_deadzone = 0U;
+    extern uint32_t g_cpu1_trial_deadzone_mm;
+    for (;;) {
+        slot->ecat_stage = 1U;
+        status_sequence += 2U;
+        cpu1_snapshot_write_begin(cpu1_status_guard(), status_sequence);
+        status->sequence = status_sequence | 1U;
+        uint32_t start = cpu1_ecat_now_us();
+        /* CPU1 的应用 MainLoop 可能首次创建 FIFO，必须先同步 CPU0 参数。 */
+        cpu1_params_sync();
+        if (MainLoop) {
+            MainLoop();
+        }
+        UINT16 al_status = 0U;
+        UINT16 al_status_code = 0U;
+        HW_EscReadWord(al_status, ESC_AL_STATUS_OFFSET);
+        HW_EscReadWord(al_status_code, ESC_AL_STATUS_CODE_OFFSET);
+        al_status = SWAPWORD(al_status);
+        al_status_code = SWAPWORD(al_status_code);
+        status->ecat_state = al_status;
+        g_cpu1_al_status_code = al_status_code;
+        slot->ecat_stage = 2U;
+        uint16_t desired_deadzone = g_cpu1_trial_deadzone_mm != 0U ?
+            (uint16_t)g_cpu1_trial_deadzone_mm : DeadZoneLength;
+        if (g_pPositionFIFO == NULL && desired_deadzone > 0U) {
+            g_pPositionFIFO = initPositionFIFO(STATIC_QUEUE_CAPACITY,
+                                               (float)desired_deadzone,
+                                               TARGET_POSITION_INTERVAL_MM);
+            if (g_pPositionFIFO != NULL) applied_deadzone = desired_deadzone;
+        } else if (g_pPositionFIFO != NULL && desired_deadzone > 0U &&
+                   desired_deadzone != applied_deadzone) {
+            setDeadzoneLength(g_pPositionFIFO, (float)desired_deadzone);
+            applied_deadzone = desired_deadzone;
+        }
+        status->active_deadzone_mm = g_pPositionFIFO != NULL ? applied_deadzone : 0U;
+        status->fifo_deadzone_passed = isDeadzonePassed(g_pPositionFIFO);
+        slot->ecat_stage = 3U;
+        Cpu1ApplInputs inputs;
+        Cpu1ApplOutputs outputs = {0};
+        Cpu1AlarmState alarms;
+        cpu1_appl_inputs_read(&inputs);
+        status->primary_speed_milli = inputs.primary_speed_rpm > 0.0f
+            ? (uint32_t)(inputs.primary_speed_rpm * 1000.0f) : 0U;
+        status->secondary_speed_milli = inputs.secondary_speed_rpm > 0.0f
+            ? (uint32_t)(inputs.secondary_speed_rpm * 1000.0f) : 0U;
+        status->calibration_position_mm = inputs.position_mm;
+        status->calibration_sample_sequence = inputs.sample_sequence;
+        status->sample_sequence = inputs.sample_sequence;
+        status->thickness_raw = (uint32_t)(int32_t)inputs.thickness_raw;
+        status->pdo_valid = inputs.valid ? 1U : 0U;
+        status->d_alarm_value = g_d_alarm_value;
+        status->speed_cal_request = g_cpu1_speed_cal_request;
+        status->speed_cal_status = g_cpu1_calibration_status == CPU1_CALIB_FAIL_TIMEOUT ? 4U :
+            g_cpu1_calibration_status >= CPU1_CALIB_FAIL_SPEED ? 3U : g_cpu1_calibration_status;
+        status->speed_cal_length_mm = g_cpu1_speed_cal_current_len;
+        status->speed_cal_progress = g_cpu1_speed_cal_progress;
+        status->speed_cal_result = g_cpu1_calibration_result;
+        status->speed_cal_speed = g_cpu1_calibration_speed;
+        status->speed_cal_voltage = g_cpu1_calibration_voltage;
+        slot->ecat_stage = 4U;
+        outputs.sequence = inputs.sample_sequence;
+        outputs.output_thickness_um = g_outputThickness;
+        outputs.stop_request = g_stop_signal ? 1U : 0U;
+        alarms = g_alarm_status;
+        cpu1_appl_outputs_publish(&outputs);
+        cpu1_appl_alarm_publish(&alarms);
+        slot->ecat_stage = 5U;
+        uint32_t elapsed = cpu1_ecat_now_us() - start;
+        slot->ecat_cycles++;
+        status->ecat_cycles = slot->ecat_cycles;
+        slot->ecat_last_us = elapsed;
+        if (elapsed > slot->ecat_max_us) slot->ecat_max_us = elapsed;
+        status->ecat_max_us = slot->ecat_max_us;
+        status->sequence = status_sequence;
+        cpu1_snapshot_write_end(cpu1_status_guard(), status_sequence);
+        slot->ecat_stage = 6U;
+        amp_barrier();
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(1));
+    }
+}
+
+
+
+
+
+
+
+
+
+
