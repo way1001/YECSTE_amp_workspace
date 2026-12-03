@@ -2,6 +2,9 @@
 
 #include "xparameters.h"
 #include "xiic.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "semphr.h"
 #include "xil_exception.h"
 #include "xil_printf.h"
 #ifdef SDT
@@ -83,7 +86,7 @@ typedef u16 AddressType;
 
 int IicEepromExample();
 
-int EepromWriteData(u16 ByteCount);
+int EepromWriteData(u8 *buffer, u16 byte_count);
 
 int EepromReadData(AddressType Address, u8 *BufferPtr, u16 ByteCount);
 
@@ -100,7 +103,8 @@ XIic IicInstance;	/* The instance of the IIC device. */
 /*
  * Write buffer for writing a page.
  */
-u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
+static SemaphoreHandle_t g_eeprom_mutex;
+#define EEPROM_TIMEOUT_TICKS (pdMS_TO_TICKS(40U) + 1U)
 
 u8 ReadBuffer[PAGE_SIZE];	/* Read buffer for reading a page. */
 
@@ -127,6 +131,8 @@ int Eeprom_Init(void)
 
 	xil_printf("IIC eeprom Init\r\n");
 
+	g_eeprom_mutex = xSemaphoreCreateMutex();
+	if (g_eeprom_mutex == NULL) return XST_FAILURE;
 	Status = IicEepromExample();
 	if (Status != XST_SUCCESS) {
 		xil_printf("IIC eeprom Example Failed\r\n");
@@ -306,81 +312,44 @@ int IicEepromExample(void)
 *		noted by the constant PAGE_SIZE.
 *
 ******************************************************************************/
-int EepromWriteData(u16 ByteCount)
+static int eeprom_send(u8 *buffer, u16 byte_count)
 {
-	int Status;
+    TickType_t start = xTaskGetTickCount();
+    TransmitComplete = 1U;
+    IicInstance.Stats.TxErrors = 0U;
+    if (XIic_Start(&IicInstance) != XST_SUCCESS ||
+        XIic_MasterSend(&IicInstance, buffer, byte_count) != XST_SUCCESS)
+        return XST_FAILURE;
 
-	/*
-	 * Set the defaults.
-	 */
-	TransmitComplete = 1;
-	IicInstance.Stats.TxErrors = 0;
+    while (xTaskGetTickCount() - start < EEPROM_TIMEOUT_TICKS) {
+        if (!XIic_IsIicBusy(&IicInstance)) {
+            if (IicInstance.Stats.TxErrors != 0U) {
+                /* The EEPROM can NACK while its previous page is being written. */
+                IicInstance.Stats.TxErrors = 0U;
+                TransmitComplete = 1U;
+                if (XIic_Start(&IicInstance) != XST_SUCCESS ||
+                    XIic_MasterSend(&IicInstance, buffer, byte_count) != XST_SUCCESS)
+                    return XST_FAILURE;
+            } else if (!TransmitComplete) {
+                return XIic_Stop(&IicInstance);
+            }
+        }
+        vTaskDelay(1U);
+    }
+    return XST_FAILURE;
+}
 
-	/*
-	 * Start the IIC device.
-	 */
-	Status = XIic_Start(&IicInstance);
-	if (Status != XST_SUCCESS) {
-		return XST_FAILURE;
-	}
-
-	/*
-	 * Send the Data.
-	 */
-	Status = XIic_MasterSend(&IicInstance, WriteBuffer, ByteCount);
-	if (Status != XST_SUCCESS) {
-		return XST_FAILURE;
-	}
-
-	/*
-	 * Wait till the transmission is completed.
-	 */
-	while ((TransmitComplete) || (XIic_IsIicBusy(&IicInstance) == TRUE)) {
-		/*
-		 * This condition is required to be checked in the case where we
-		 * are writing two consecutive buffers of data to the EEPROM.
-		 * The EEPROM takes about 2 milliseconds time to update the data
-		 * internally after a STOP has been sent on the bus.
-		 * A NACK will be generated in the case of a second write before
-		 * the EEPROM updates the data internally resulting in a
-		 * Transmission Error.
-		 */
-		if (IicInstance.Stats.TxErrors != 0) {
-
-
-			/*
-			 * Enable the IIC device.
-			 */
-			Status = XIic_Start(&IicInstance);
-			if (Status != XST_SUCCESS) {
-				return XST_FAILURE;
-			}
-
-
-			if (!XIic_IsIicBusy(&IicInstance)) {
-				/*
-				 * Send the Data.
-				 */
-				Status = XIic_MasterSend(&IicInstance,
-							 WriteBuffer,
-							 ByteCount);
-				if (Status == XST_SUCCESS) {
-					IicInstance.Stats.TxErrors = 0;
-				} else {
-				}
-			}
-		}
-	}
-
-	/*
-	 * Stop the IIC device.
-	 */
-	Status = XIic_Stop(&IicInstance);
-	if (Status != XST_SUCCESS) {
-		return XST_FAILURE;
-	}
-
-	return XST_SUCCESS;
+int EepromWriteData(u8 *buffer, u16 byte_count)
+{
+    if (buffer == NULL || byte_count < sizeof(AddressType) ||
+        byte_count > sizeof(AddressType) + PAGE_SIZE ||
+        g_eeprom_mutex == NULL ||
+        xSemaphoreTake(g_eeprom_mutex, EEPROM_TIMEOUT_TICKS) != pdTRUE)
+        return XST_FAILURE;
+    int result = eeprom_send(buffer, byte_count);
+    if (result != XST_SUCCESS) XIic_Reset(&IicInstance);
+    xSemaphoreGive(g_eeprom_mutex);
+    return result;
 }
 
 /*****************************************************************************/
@@ -395,62 +364,32 @@ int EepromWriteData(u16 ByteCount)
 * @note		None.
 *
 ******************************************************************************/
-int EepromReadData(AddressType Address, u8 *BufferPtr, u16 ByteCount)
+int EepromReadData(AddressType address, u8 *buffer, u16 byte_count)
 {
-	int Status;
+    if (buffer == NULL || byte_count == 0U || g_eeprom_mutex == NULL ||
+        xSemaphoreTake(g_eeprom_mutex, EEPROM_TIMEOUT_TICKS) != pdTRUE)
+        return XST_FAILURE;
 
-	/*
-	 * Set the Defaults.
-	 */
-	ReceiveComplete = 1;
-
-	/*
-	 * Position the Pointer in EEPROM.
-	 */
-	if (sizeof(Address) == 1) {
-		WriteBuffer[0] = (u8) (Address);
-	} else {
-		WriteBuffer[0] = (u8) (Address >> 8);
-		WriteBuffer[1] = (u8) (Address);
-	}
-
-	Status = EepromWriteData(sizeof(Address));
-	if (Status != XST_SUCCESS) {
-		return XST_FAILURE;
-	}
-
-	/*
-	 * Start the IIC device.
-	 */
-	Status = XIic_Start(&IicInstance);
-	if (Status != XST_SUCCESS) {
-		return XST_FAILURE;
-	}
-
-	/*
-	 * Receive the Data.
-	 */
-	Status = XIic_MasterRecv(&IicInstance, BufferPtr, ByteCount);
-	if (Status != XST_SUCCESS) {
-		return XST_FAILURE;
-	}
-
-	/*
-	 * Wait till all the data is received.
-	 */
-	while ((ReceiveComplete) || (XIic_IsIicBusy(&IicInstance) == TRUE)) {
-
-	}
-
-	/*
-	 * Stop the IIC device.
-	 */
-	Status = XIic_Stop(&IicInstance);
-	if (Status != XST_SUCCESS) {
-		return XST_FAILURE;
-	}
-
-	return XST_SUCCESS;
+    u8 pointer[sizeof(AddressType)] = {(u8)(address >> 8), (u8)address};
+    int result = eeprom_send(pointer, sizeof(pointer));
+    if (result == XST_SUCCESS) {
+        TickType_t start = xTaskGetTickCount();
+        ReceiveComplete = 1U;
+        result = XST_FAILURE;
+        if (XIic_Start(&IicInstance) == XST_SUCCESS &&
+            XIic_MasterRecv(&IicInstance, buffer, byte_count) == XST_SUCCESS) {
+            while (xTaskGetTickCount() - start < EEPROM_TIMEOUT_TICKS) {
+                if (!ReceiveComplete && !XIic_IsIicBusy(&IicInstance)) {
+                    result = XIic_Stop(&IicInstance);
+                    break;
+                }
+                vTaskDelay(1U);
+            }
+        }
+    }
+    if (result != XST_SUCCESS) XIic_Reset(&IicInstance);
+    xSemaphoreGive(g_eeprom_mutex);
+    return result;
 }
 
 /*****************************************************************************/

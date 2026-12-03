@@ -7,6 +7,7 @@
 #include "xparameters.h"
 #include "xstatus.h"
 #include "xinterrupt_wrap.h"
+#include "sleep.h"
 #include "ad9248_sample.h"
 #include "modbus/user_mb_app.h"
 
@@ -14,8 +15,12 @@ extern u16 RatedSpeed;
 
 #define AD9248_SPECTRUM_BASE XPAR_AD9248_SPECTRUM_0_BASEADDR
 #define AD9248_SPECTRUM_START 0x00U
+#define AD9248_SPECTRUM_FRAME_LEN 0x04U
 #define AD9248_SPECTRUM_SAMPLE_DIV 0x08U
 #define AD9248_RT_FRAME_LEN 0x0CU
+#define AD9248_SPECTRUM_ORIGIN 0x10U
+#define SPEC_START_BIT 0x1U
+#define SPEC_ABORT_BIT 0x4U
 
 #define RT_DMA_BASE XPAR_AXI_DMA_2_BASEADDR
 #define RT_DMA_INTR XPAR_FABRIC_XAXIDMA_2_INTR
@@ -47,10 +52,16 @@ static uint32_t g_spec_sequence;
 static volatile unsigned g_spec_ready_index;
 static volatile uint8_t g_spec_ready;
 static volatile uint8_t g_spec_active;
+static volatile uint8_t g_spec_prearmed;
 static uint8_t g_spec_stable_count;
 static uint8_t g_spec_stable;
 static uint8_t g_spec_stability_divider;
 static uint32_t g_spec_done_age_ms;
+static TickType_t g_spec_started_at;
+static TickType_t g_spec_report_after;
+static uint32_t g_spec_start_rt_ioc;
+static uint32_t g_spec_start_rt_restarts;
+static uint8_t g_spec_wait_reported;
 static uint32_t g_spec_sync_sum[SPEC_SAMPLES];
 static uint16_t g_spec_sync_hist[SPEC_SYNC_FRAMES][SPEC_SAMPLES];
 static uint8_t g_spec_sync_index;
@@ -86,7 +97,9 @@ void cpu0_ch1_rt_dma_service(void)
         xTaskGetTickCount() - last_failure < pdMS_TO_TICKS(100))
         return;
 
-    u32 control = AD9248_SAMPLE_mReadReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_START);
+    /* The PL clears the spectrum start bit. Never replay it from a saved value. */
+    u32 control = AD9248_SAMPLE_mReadReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_START) &
+        ~(SPEC_START_BIT | SPEC_ABORT_BIT);
     AD9248_SAMPLE_mWriteReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_START, control & ~0x2U);
     if (cpu0_dma_reset(&g_dma) == XST_SUCCESS) {
         Xil_DCacheFlushRange((UINTPTR)g_buf[g_write_index], sizeof(g_buf[0]));
@@ -116,13 +129,19 @@ static void cpu0_ch1_spectrum_isr(void *callback)
     if (irq & XAXIDMA_IRQ_IOC_MASK) {
         unsigned completed = g_spec_write_index;
         XAxiDma_IntrAckIrq(dma, XAXIDMA_IRQ_IOC_MASK, XAXIDMA_DEVICE_TO_DMA);
+        if (!g_spec_active) {
+            g_spec_prearmed = 0U;
+            return;
+        }
         Xil_DCacheInvalidateRange((UINTPTR)g_spec_buf[completed], sizeof(g_spec_buf[0]));
         g_spec_ready_index = completed;
         g_spec_ready = 1U;
         g_spec_active = 0U;
     }
-    if (irq & XAXIDMA_IRQ_ERROR_MASK)
+    if (irq & XAXIDMA_IRQ_ERROR_MASK) {
+        g_spec_prearmed = 0U;
         XAxiDma_IntrAckIrq(dma, irq, XAXIDMA_DEVICE_TO_DMA);
+    }
 }
 
 static void cpu0_spectrum_process_frame(const uint32_t *raw)
@@ -190,16 +209,45 @@ static void cpu0_spectrum_process_frame(const uint32_t *raw)
 static int cpu0_spectrum_start(uint32_t frame_len)
 {
     u32 control;
-    Xil_DCacheFlushRange((UINTPTR)g_spec_buf[g_spec_write_index], sizeof(g_spec_buf[0]));
-    if (XAxiDma_SimpleTransfer(&g_spec_dma, (UINTPTR)g_spec_buf[g_spec_write_index],
-                               SPEC_BYTES, XAXIDMA_DEVICE_TO_DMA) != XST_SUCCESS)
-        return 0;
-    AD9248_SAMPLE_mWriteReg(AD9248_SPECTRUM_BASE, 0x04U, frame_len);
+    AD9248_SAMPLE_mWriteReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_FRAME_LEN, frame_len);
+    if (!g_spec_prearmed) {
+        Xil_DCacheFlushRange((UINTPTR)g_spec_buf[g_spec_write_index], sizeof(g_spec_buf[0]));
+        if (g_spec_sequence != 0U) usleep(50U);
+        if (XAxiDma_SimpleTransfer(&g_spec_dma, (UINTPTR)g_spec_buf[g_spec_write_index],
+                                   SPEC_BYTES, XAXIDMA_DEVICE_TO_DMA) != XST_SUCCESS)
+            return 0;
+    }
+    usleep(50U);
+    AD9248_SAMPLE_mWriteReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_ORIGIN, 0U);
     control = AD9248_SAMPLE_mReadReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_START);
-    AD9248_SAMPLE_mWriteReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_START,
-                            (control & ~0x1U) | 0x1U);
+    g_spec_started_at = xTaskGetTickCount();
+    g_spec_report_after = pdMS_TO_TICKS(frame_len / 5U + 5000U);
+    g_spec_start_rt_ioc = g_dma_ioc_count;
+    g_spec_start_rt_restarts = g_dma_restart_count;
+    g_spec_wait_reported = 0U;
     g_spec_active = 1U;
+    g_spec_prearmed = 0U;
+    AD9248_SAMPLE_mWriteReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_START,
+                            (control & ~SPEC_ABORT_BIT) | SPEC_START_BIT);
     return 1;
+}
+
+static int cpu0_spectrum_abort(void)
+{
+    u32 control = AD9248_SAMPLE_mReadReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_START) &
+        ~(SPEC_START_BIT | SPEC_ABORT_BIT);
+    AD9248_SAMPLE_mWriteReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_START,
+                            control | SPEC_ABORT_BIT);
+    usleep(50U);
+    AD9248_SAMPLE_mWriteReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_START, control);
+    int result = cpu0_dma_reset(&g_spec_dma);
+    if (result == XST_SUCCESS)
+        XAxiDma_IntrEnable(&g_spec_dma, XAXIDMA_IRQ_IOC_MASK | XAXIDMA_IRQ_ERROR_MASK,
+                           XAXIDMA_DEVICE_TO_DMA);
+    g_spec_ready = 0U;
+    g_spec_active = 0U;
+    g_spec_prearmed = 0U;
+    return result;
 }
 
 void cpu0_ch1_spectrum_service(uint32_t primary_speed_milli)
@@ -220,6 +268,7 @@ void cpu0_ch1_spectrum_service(uint32_t primary_speed_milli)
         g_spec_ready = 0U;
         cpu0_spectrum_process_frame(g_spec_buf[g_spec_ready_index]);
         snapshot.sequence = ++g_spec_sequence;
+        if (snapshot.sequence == 1U) xil_printf("[Spectrum] first result published\r\n");
         snapshot.valid = 1U;
         for (i = 0U; i < SPEC_SAMPLES; ++i)
             snapshot.data[i] = g_spectrum_data[i];
@@ -236,21 +285,23 @@ void cpu0_ch1_spectrum_service(uint32_t primary_speed_milli)
         g_spec_stability_divider = 0U;
         g_spec_ready = 0U;
         if (g_spec_active) {
-            u32 control = AD9248_SAMPLE_mReadReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_START);
-            AD9248_SAMPLE_mWriteReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_START,
-                                    control & ~0x1U);
-            XAxiDma_Reset(&g_spec_dma);
-            {
-                unsigned timeout = 100000U;
-                while (timeout-- != 0U && !XAxiDma_ResetIsDone(&g_spec_dma)) { }
-            }
-            XAxiDma_IntrEnable(&g_spec_dma,
-                               XAXIDMA_IRQ_IOC_MASK | XAXIDMA_IRQ_ERROR_MASK,
-                               XAXIDMA_DEVICE_TO_DMA);
-            g_spec_ready = 0U;
-            g_spec_active = 0U;
+            if (g_spec_sequence == 0U)
+                xil_printf("[Spectrum] capture aborted: speed(x10)=%u rated=%u\r\n",
+                           (unsigned)(speed_m_per_min * 10.0f), (unsigned)RatedSpeed);
+            (void)cpu0_spectrum_abort();
         }
         return;
+    }
+    if (g_spec_active && !g_spec_wait_reported &&
+        xTaskGetTickCount() - g_spec_started_at >= g_spec_report_after) {
+        g_spec_wait_reported = 1U;
+        u32 dma_status = XAxiDma_ReadReg(SPEC_DMA_BASE, XAXIDMA_RX_OFFSET + XAXIDMA_SR_OFFSET);
+        u32 samples = AD9248_SAMPLE_mReadReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_FRAME_LEN);
+        u32 divider = AD9248_SAMPLE_mReadReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_SAMPLE_DIV);
+        xil_printf("[Spectrum] waiting for PL output: dma=0x%08x samples=%u div=%u rt_ioc=%u rt_restarts=%u\r\n",
+                   (unsigned)dma_status, (unsigned)samples, (unsigned)divider,
+                   (unsigned)(g_dma_ioc_count - g_spec_start_rt_ioc),
+                   (unsigned)(g_dma_restart_count - g_spec_start_rt_restarts));
     }
     if (++g_spec_stability_divider < 2U) return;
     g_spec_stability_divider = 0U;
@@ -261,7 +312,10 @@ void cpu0_ch1_spectrum_service(uint32_t primary_speed_milli)
         frame_len = (uint32_t)(5000.0f * (128000.0f / speed_mm_s));
         if (frame_len < 1000U) frame_len = 1000U;
         if (frame_len > 640000U) frame_len = 640000U;
-        (void)cpu0_spectrum_start(frame_len);
+        if (cpu0_spectrum_start(frame_len) && g_spec_sequence == 0U)
+            xil_printf("[Spectrum] capture armed: samples=%u speed(x10)=%u rated=%u\r\n",
+                       (unsigned)frame_len, (unsigned)(speed_m_per_min * 10.0f),
+                       (unsigned)RatedSpeed);
     }
 }
 
@@ -309,6 +363,7 @@ int cpu0_ch1_rt_dma_init(void)
     if (!config || XAxiDma_CfgInitialize(&g_dma, config) != XST_SUCCESS) return XST_FAILURE;
     if (!spec_config || XAxiDma_CfgInitialize(&g_spec_dma, spec_config) != XST_SUCCESS) return XST_FAILURE;
     if (cpu0_dma_reset(&g_dma) != XST_SUCCESS) return XST_FAILURE;
+    if (cpu0_dma_reset(&g_spec_dma) != XST_SUCCESS) return XST_FAILURE;
     if (XSetupInterruptSystem(&g_dma, cpu0_ch1_rt_isr, RT_DMA_INTR,
                               config->IntrParent, XINTERRUPT_DEFAULT_PRIORITY) != XST_SUCCESS)
         return XST_FAILURE;
@@ -336,6 +391,17 @@ int cpu0_ch1_rt_dma_start(void)
     Xil_DCacheFlushRange((UINTPTR)g_buf[0], sizeof(g_buf[0]));
     if (XAxiDma_SimpleTransfer(&g_dma, (UINTPTR)g_buf[0], RT_BYTES,
                                XAXIDMA_DEVICE_TO_DMA) != XST_SUCCESS) return -1;
+    /* Match the single-core startup: arm the first spectrum RX before enabling RT. */
+    Xil_DCacheFlushRange((UINTPTR)g_spec_buf[0], sizeof(g_spec_buf[0]));
+    g_spec_prearmed = 1U;
+    if (XAxiDma_SimpleTransfer(&g_spec_dma, (UINTPTR)g_spec_buf[0], SPEC_BYTES,
+                               XAXIDMA_DEVICE_TO_DMA) != XST_SUCCESS) {
+        g_spec_prearmed = 0U;
+        xil_printf("[Spectrum] boot RX pre-arm failed\r\n");
+    } else {
+        xil_printf("[Spectrum] DMA1 RX pre-armed before RT: bytes=%u\r\n",
+                   (unsigned)SPEC_BYTES);
+    }
     AD9248_SAMPLE_mWriteReg(AD9248_SPECTRUM_BASE, AD9248_RT_FRAME_LEN, RT_SAMPLES);
     AD9248_SAMPLE_mWriteReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_SAMPLE_DIV, 3999U);
     u32 control = AD9248_SAMPLE_mReadReg(AD9248_SPECTRUM_BASE, AD9248_SPECTRUM_START);

@@ -69,7 +69,7 @@ extern Cpu1AlarmState g_alarm_status;
 static volatile unsigned short cpu1_realtime_regs[16];
 #define RealTimeDraftRatio  cpu1_realtime_regs[0]
 #define RealTimeTG          cpu1_realtime_regs[1]
-#define RealTimeDValue      cpu1_realtime_regs[3]
+#define RealTimeDValue      g_cpu1_realtime_d_value
 #define RealTimeTGDistance  cpu1_realtime_regs[4]
 #define RealTimeAlarmStatus cpu1_realtime_regs[5]
 
@@ -102,7 +102,8 @@ extern float lower_intercept;
 
 extern float g_front_tension_ratio;
 
-extern uint8_t g_stop_signal;
+extern uint32_t g_cpu1_quality_alarm_bits;
+int16_t g_cpu1_realtime_d_value;
 extern volatile int32_t g_d_alarm_value;
 
 volatile float s_ecatOutputThickness = 0;
@@ -863,10 +864,7 @@ static void UpdateEcatProcessData(UINT16 measuredThicknessUm) {
     alarm_bits |= (1 << 6);
   // if (!dc_ok)
   //   alarm_bits |= (1 << 7);
-  if (g_stop_signal)
-    alarm_bits |= (1 << 0);
-
-  RealTimeAlarmStatus = alarm_bits;
+  RealTimeAlarmStatus = alarm_bits | g_cpu1_quality_alarm_bits;
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////

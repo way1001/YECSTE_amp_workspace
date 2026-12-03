@@ -9,7 +9,7 @@ static Cpu1ApplOutputs g_last_output;
 static Cpu1AlarmState g_last_alarm;
 extern volatile float g_cpu1_primary_velocity_p __attribute__((weak));
 extern volatile float g_cpu1_primary_velocity_s __attribute__((weak));
-extern volatile uint8_t g_stop_signal;
+extern uint32_t g_cpu1_quality_alarm_bits;
 
 void cpu1_appl_inputs_read(Cpu1ApplInputs *out)
 {
@@ -45,7 +45,7 @@ void cpu1_appl_alarm_publish(const Cpu1AlarmState *value)
     volatile Cpu1ControlStatus *status = cpu1_status_snapshot();
     if (!value) return;
     g_last_alarm = *value;
-    status->alarm_bits = (g_stop_signal ? 1U : 0U) |
+    status->alarm_bits = g_cpu1_quality_alarm_bits |
                          (value->d_alarm ? 2U : 0U) |
                          (value->tg_alarm ? 4U : 0U) |
                          (value->as_alarm ? 8U : 0U) |

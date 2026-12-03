@@ -30,6 +30,7 @@ extern volatile int16_t g_a_history[HISTORY_SIZE], g_a_history_5m[HISTORY_SIZE];
 extern volatile uint8_t g_history_idx, g_history_idx_1m, g_history_idx_5m, g_history_idx_10m, g_history_idx_a5m;
 extern volatile u8 g_auto_deadzone_start, g_auto_dz_ref_valid;
 extern uint16_t g_auto_dz_trial_mm;
+extern uint32_t g_cpu0_quality_alarm_bits;
 void AutoDeadzoneDiscardRef(void);
 int AutoDeadzoneApply(void);
 

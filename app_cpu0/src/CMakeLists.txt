@@ -13,6 +13,7 @@ collect(PROJECT_LIB_DEPS xilstandalone;xiltimer;lwip220;freertos)
 collect(PROJECT_LIB_DEPS xil)
 collect(PROJECT_LIB_DEPS gcc)
 collect(PROJECT_LIB_DEPS c)
+collect(PROJECT_LIB_DEPS m)
 
 # Use CMAKE_LIBRARY_PATH in link_directories
 link_directories(${CMAKE_LIBRARY_PATH})

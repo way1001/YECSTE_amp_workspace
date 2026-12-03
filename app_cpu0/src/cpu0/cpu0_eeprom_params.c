@@ -90,6 +90,14 @@ void cpu0_publish_command(void)
     command->total_draft_multiple = TotalDraftMultiple;
     command->deadzone_mm = DeadZoneLength;
     command->trial_deadzone_mm = g_auto_dz_trial_mm;
+    command->start_comp_coeff = StartCompCoeff;
+    command->stop_comp_coeff = StopCompCoeff;
+    command->first_stage_start_comp_coeff = FirstStageStartCompCoeff;
+    command->inching_comp_coeff = InchingCompCoeff;
+    command->creep_comp_coeff = CreepCompCoeff;
+    command->tg_min_speed = TGMinSpeed;
+    command->d_value = DValue;
+    command->quality_alarm_bits = g_cpu0_quality_alarm_bits;
     command->magnification_permille = MagnificationRatio;
     command->state_quantity = StateQuantity;
     command->rollers_tratio = cpu0_rollers_tratio;

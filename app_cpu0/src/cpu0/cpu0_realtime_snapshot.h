@@ -13,6 +13,8 @@ typedef struct {
     uint32_t output_thickness_um;
     uint32_t stop_request;
     int32_t d_alarm_value;
+    int32_t realtime_d_value;
+    uint32_t status_sequence;
 } Cpu0RealtimeSnapshot;
 
 int cpu0_realtime_snapshot_read(Cpu0RealtimeSnapshot *out);

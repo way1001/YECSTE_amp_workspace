@@ -23,7 +23,8 @@ extern volatile PositionFIFO *g_pPositionFIFO;
 extern u16 DeadZoneLength;
 extern Cpu1AlarmState g_alarm_status;
 extern volatile float g_outputThickness;
-extern volatile uint8_t g_stop_signal;
+extern uint32_t g_cpu1_quality_alarm_bits;
+extern int16_t g_cpu1_realtime_d_value;
 extern volatile int32_t g_d_alarm_value;
 
 volatile uint16_t g_cpu1_al_status_code;
@@ -78,6 +79,7 @@ void cpu1_ecat_task(void *argument)
     status->active_deadzone_mm = 0U;
     status->fifo_deadzone_passed = 0U;
     status->d_alarm_value = 0;
+    status->realtime_d_value = 0;
     status->ecat_cycles = 0U;
     status->ecat_max_us = 0U;
     *cpu1_status_guard() = 0U;
@@ -136,6 +138,7 @@ void cpu1_ecat_task(void *argument)
         status->thickness_raw = (uint32_t)(int32_t)inputs.thickness_raw;
         status->pdo_valid = inputs.valid ? 1U : 0U;
         status->d_alarm_value = g_d_alarm_value;
+        status->realtime_d_value = g_cpu1_realtime_d_value;
         status->speed_cal_request = g_cpu1_speed_cal_request;
         status->speed_cal_status = g_cpu1_calibration_status == CPU1_CALIB_FAIL_TIMEOUT ? 4U :
             g_cpu1_calibration_status >= CPU1_CALIB_FAIL_SPEED ? 3U : g_cpu1_calibration_status;
@@ -147,7 +150,7 @@ void cpu1_ecat_task(void *argument)
         slot->ecat_stage = 4U;
         outputs.sequence = inputs.sample_sequence;
         outputs.output_thickness_um = g_outputThickness;
-        outputs.stop_request = g_stop_signal ? 1U : 0U;
+        outputs.stop_request = g_cpu1_quality_alarm_bits & 1U;
         alarms = g_alarm_status;
         cpu1_appl_outputs_publish(&outputs);
         cpu1_appl_alarm_publish(&alarms);

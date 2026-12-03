@@ -65,7 +65,6 @@ struct {
 
 extern SemaphoreHandle_t xLWIP_Ready_Sem;
 extern EventGroupHandle_t xLWIP_EventGroup;
-extern u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
 
 /* ---------- 内部函数 ---------- */
 static void tcp_server_thread(void *arg);
@@ -603,11 +602,12 @@ if (mask != 0x00000000 && mask != 0xFFFFFFFF) {
         
         uint16_t eeprom_target_addr = 0x100;  // 目标 EEPROM 地址（要写入的地址值）
         uint16_t eeprom_addr_be = htons(eeprom_target_addr);  // 转为大端序（高位在前）
+        u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
         memcpy(WriteBuffer, &eeprom_addr_be, 2);
         memcpy(WriteBuffer + 2, &ipaddr.addr, 4);
         memcpy(WriteBuffer + 6, &netmask.addr, 4);
         memcpy(WriteBuffer + 10, &gw.addr, 4);
-        EepromWriteData(14);
+        EepromWriteData(WriteBuffer, 14);
         xil_printf("[LWIP] Default IP saved to EEPROM 0x100\n");
       }
     }

@@ -1,3 +1,4 @@
+#include <math.h>
 #include "xil_types.h"
 #include "xstatus.h"
 #include "FreeRTOS.h"
@@ -15,15 +16,15 @@
 #include "cpu1_ecat_snapshot.h"
 
 extern u16 *targetVariables[];
-extern u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
 extern USHORT usSRegHoldEEPROMBuf[S_REG_HOLDING_EEPROM_NREGS];
 extern u16 ZeroVoltage;
 static uint32_t g_last_quality_sample_sequence;
+uint32_t g_cpu0_quality_alarm_bits;
+static TickType_t g_last_quality_frame_tick;
 typedef struct {
-    uint32_t start_distance_milli;
-    uint32_t target_distance_milli;
-    uint32_t sample_count;
-    int64_t sample_sum;
+    uint32_t distance_um;
+    uint32_t target_um;
+    int64_t weighted_sum;
 } Cpu0SegmentAccumulator;
 
 typedef struct {
@@ -36,13 +37,12 @@ typedef struct {
     int64_t sum_deviation;
 } Cpu0SegmentWindow;
 
-static uint32_t g_quality_distance_milli;
 static int32_t g_cv_window_1m[CPU0_QUALITY_HISTORY_SIZE];
 static int32_t g_cv_window_5m[20];
 static int32_t g_cv_window_10m[10];
-static Cpu0SegmentAccumulator g_segment_1m = {0U, 1000U, 0U, 0};
-static Cpu0SegmentAccumulator g_segment_5m = {0U, 5000U, 0U, 0};
-static Cpu0SegmentAccumulator g_segment_10m = {0U, 10000U, 0U, 0};
+static Cpu0SegmentAccumulator g_segment_1m = {.target_um = 1000000U};
+static Cpu0SegmentAccumulator g_segment_5m = {.target_um = 5000000U};
+static Cpu0SegmentAccumulator g_segment_10m = {.target_um = 10000000U};
 static Cpu0SegmentWindow g_segment_window_1m = {g_cv_window_1m, 100U, 0U, 0U, 0, 0, 0};
 static Cpu0SegmentWindow g_segment_window_5m = {g_cv_window_5m, 20U, 0U, 0U, 0, 0, 0};
 static Cpu0SegmentWindow g_segment_window_10m = {g_cv_window_10m, 10U, 0U, 0U, 0, 0, 0};
@@ -53,6 +53,7 @@ static int64_t g_full_raw_sum_sq;
 static int64_t g_full_deviation_sum;
 static uint32_t g_full_count;
 static uint8_t g_full_stats_valid;
+static float g_full_cv_ema;
 
 /* CPU0-owned calibration accumulators. CPU1 only publishes the real-time sample. */
 static uint64_t g_cal_distance_mm;
@@ -194,7 +195,8 @@ static uint32_t cpu0_process_rt_quality(const Cpu0Ch1RealtimeSnapshot *snapshot,
     if (valid_count != 0U) {
         quality->sample_average = (int32_t)(valid_sum / valid_count);
         quality->sample_count = valid_count;
-        quality->thickness_raw = quality->sample_average;
+        quality->thickness_raw = quality->sample_average - (int32_t)ZeroVoltage;
+        quality->thickness_deviation = quality->sample_average - (int32_t)FrontCalibration;
     }
 
     if (control->primary_speed_milli != 0U &&
@@ -220,7 +222,7 @@ static uint32_t cpu0_process_rt_quality(const Cpu0Ch1RealtimeSnapshot *snapshot,
                 (CVStopLength >= 10U ? quality->window_10m_ready : quality->window_1m_ready);
             const int as_ready = ASStopLength >= 100U ? g_full_stats_valid :
                 (ASStopLength >= 10U ? quality->window_10m_ready : quality->window_1m_ready);
-            const int32_t cv = CVStopLength >= 100U ? quality->cv_full_raw :
+            const int32_t cv = CVStopLength >= 100U ? quality->cv_full :
                 (CVStopLength >= 10U ? quality->cv_10m_raw : quality->cv_1m_raw);
             const int32_t as = ASStopLength >= 100U ? quality->a_full :
                 (ASStopLength >= 10U ? quality->a_10m : quality->a_1m);
@@ -254,11 +256,12 @@ int cpu0_save_calibration_value(uint16_t address, uint16_t *target, int32_t resu
 {
     if (target == 0 || result <= 0 || result > UINT16_MAX) return 0;
     uint16_t value = (uint16_t)result;
+    u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
     WriteBuffer[0] = (u8)(address >> 8U);
     WriteBuffer[1] = (u8)address;
     WriteBuffer[2] = (u8)value;
     WriteBuffer[3] = (u8)(value >> 8U);
-    if (EepromWriteData(4U) != XST_SUCCESS) return 0;
+    if (EepromWriteData(WriteBuffer, 4U) != XST_SUCCESS) return 0;
     usSRegHoldEEPROMBuf[(address - 0x1000U) / 2U] = value;
     *target = value;
     return 1;
@@ -294,15 +297,17 @@ static int cpu0_save_speed_calibration(void)
         cpu0_save_calibration_value(0x103AU, &RatedSpeedCalibration, g_calibration_result);
 }
 
-static double cpu0_sqrt(double value)
+static int32_t cpu0_cv_display(int32_t raw, float *ema)
 {
-    double estimate;
-    unsigned i;
-    if (value <= 0.0) return 0.0;
-    estimate = value > 1.0 ? value : 1.0;
-    for (i = 0U; i < 12U; ++i)
-        estimate = 0.5 * (estimate + value / estimate);
-    return estimate;
+    float delta = raw - *ema;
+    float weight = fabsf(delta) > 50.0f ? 0.8f : 0.15f;
+    *ema = *ema == 0.0f ? (float)raw : *ema + delta * weight;
+    float clamped = fminf(1200.0f, fmaxf(20.0f, *ema));
+    float exponent = fminf(20.0f, fmaxf(-20.0f,
+        (CVCalibrationReferenceValue - clamped) / 100.0f));
+    float factor = fminf(10.0f, fmaxf(0.0f,
+        1.0f + (CVDisplayAdjustmentFactor / 1000.0f - 1.0f) * expf(exponent)));
+    return (int32_t)(clamped * factor + 0.5f);
 }
 
 static void cpu0_calc_cv_a(int64_t sum, int64_t sum_sq, uint32_t count,
@@ -315,7 +320,7 @@ static void cpu0_calc_cv_a(int64_t sum, int64_t sum_sq, uint32_t count,
     mean = (double)sum / (double)count;
     variance = ((double)sum_sq / (double)count) - mean * mean;
     if (variance < 0.0) variance = 0.0;
-    *cv = mean > 1.0 ? (int32_t)((cpu0_sqrt(variance) / mean) * 10000.0 + 0.5) : 0;
+    *cv = mean > 1.0 ? (int32_t)((sqrt(variance) / mean) * 10000.0 + 0.5) : 0;
     *a = reference > 1U ? (int32_t)(((double)deviation_sum /
                                      (double)count / (double)reference) * 10000.0 + 0.5) : 0;
 }
@@ -350,15 +355,32 @@ static void cpu0_segment_window_add(Cpu0SegmentWindow *window,
     mean = (double)window->sum / (double)window->capacity;
     variance = (double)window->sum_sq / (double)window->capacity - mean * mean;
     if (variance < 0.0) variance = 0.0;
-    *cv = mean > 1.0 ? (int32_t)((cpu0_sqrt(variance) / mean) * 10000.0 + 0.5) : 0;
+    *cv = mean > 1.0 ? (int32_t)((sqrt(variance) / mean) * 10000.0 + 0.5) : 0;
     *a = reference > 1 ? (int32_t)(((double)window->sum_deviation /
                                     (double)window->capacity /
                                     (double)reference) * 10000.0 + 0.5) : 0;
     *ready = 1U;
 }
 
+/* Split the frame at an exact boundary and carry its remainder to the next segment. */
+static int cpu0_segment_accumulate(Cpu0SegmentAccumulator *segment, uint32_t *distance_um,
+                                   int32_t thickness, int32_t *segment_average)
+{
+    uint32_t part = segment->target_um - segment->distance_um;
+    if (part > *distance_um) part = *distance_um;
+    segment->weighted_sum += (int64_t)part * thickness;
+    segment->distance_um += part;
+    *distance_um -= part;
+    if (segment->distance_um != segment->target_um) return 0;
+    *segment_average = (int32_t)(segment->weighted_sum / segment->target_um);
+    segment->distance_um = 0U;
+    segment->weighted_sum = 0;
+    return 1;
+}
+
 static void cpu0_segment_add(Cpu0SegmentAccumulator *segment,
                              Cpu0SegmentWindow *window,
+                             uint32_t distance_um,
                              int32_t thickness,
                              int32_t reference,
                              int32_t *cv,
@@ -369,56 +391,35 @@ static void cpu0_segment_add(Cpu0SegmentAccumulator *segment,
                              uint8_t *history_index,
                              uint8_t cv_divisor)
 {
-    uint32_t distance_from_start;
-    int32_t segment_average;
-    int32_t cv_value;
-    if (!segment || !window || !cv || !a || !ready) return;
-    if (segment->sample_count == 0U)
-        segment->start_distance_milli = g_quality_distance_milli;
-    distance_from_start = g_quality_distance_milli - segment->start_distance_milli;
-    if (distance_from_start < segment->target_distance_milli) {
-        segment->sample_sum += thickness;
-        ++segment->sample_count;
-        return;
+    while (distance_um != 0U) {
+        int32_t average, cv_value;
+        if (!cpu0_segment_accumulate(segment, &distance_um, thickness, &average)) return;
+        cpu0_segment_window_add(window, average, reference, &cv_value, a, ready);
+        if (!*ready) continue;
+        *cv = cv_value / cv_divisor;
+        cv_history[*history_index] = *cv > 65535 ? 65535U : (uint16_t)*cv;
+        a_history[*history_index] = *a < -32768 ? -32768 :
+            (*a > 32767 ? 32767 : (int16_t)*a);
+        *history_index = (uint8_t)((*history_index + 1U) % CPU0_QUALITY_HISTORY_SIZE);
     }
-    if (segment->sample_count != 0U) {
-        segment_average = (int32_t)(segment->sample_sum / (int64_t)segment->sample_count);
-        cpu0_segment_window_add(window, segment_average, reference, &cv_value, a, ready);
-        if (*ready) {
-            *cv = cv_divisor > 1U ? cv_value / cv_divisor : cv_value;
-            if (cv_history && a_history && history_index) {
-                cv_history[*history_index] = *cv < 0 ? 0U :
-                    (*cv > 65535 ? 65535U : (uint16_t)*cv);
-                a_history[*history_index] = *a < -32768 ? -32768 :
-                    (*a > 32767 ? 32767 : (int16_t)*a);
-                *history_index = (uint8_t)((*history_index + 1U) % CPU0_QUALITY_HISTORY_SIZE);
-            }
-        }
-    }
-    segment->start_distance_milli = g_quality_distance_milli;
-    segment->sample_count = 1U;
-    segment->sample_sum = thickness;
 }
 
 static void cpu0_reset_quality_segments(void)
 {
     unsigned i;
-    g_quality_distance_milli = 0U;
     g_full_distance_milli = 0U;
     g_full_raw_sum = 0;
     g_full_raw_sum_sq = 0;
     g_full_deviation_sum = 0;
     g_full_count = 0U;
     g_full_stats_valid = 0U;
-    g_segment_1m.start_distance_milli = 0U;
-    g_segment_1m.sample_count = 0U;
-    g_segment_1m.sample_sum = 0;
-    g_segment_5m.start_distance_milli = 0U;
-    g_segment_5m.sample_count = 0U;
-    g_segment_5m.sample_sum = 0;
-    g_segment_10m.start_distance_milli = 0U;
-    g_segment_10m.sample_count = 0U;
-    g_segment_10m.sample_sum = 0;
+    g_full_cv_ema = 0.0f;
+    g_segment_1m.distance_um = 0U;
+    g_segment_1m.weighted_sum = 0;
+    g_segment_5m.distance_um = 0U;
+    g_segment_5m.weighted_sum = 0;
+    g_segment_10m.distance_um = 0U;
+    g_segment_10m.weighted_sum = 0;
     for (i = 0U; i < 3U; ++i) {
         Cpu0SegmentWindow *window = i == 0U ? &g_segment_window_1m :
             (i == 1U ? &g_segment_window_5m : &g_segment_window_10m);
@@ -444,8 +445,11 @@ static volatile AutoDzState g_dz_state;
 static volatile uint8_t g_dz_stop;
 static uint16_t g_dz_max, g_dz_step, g_dz_best;
 static int32_t g_dz_best_cv;
-static uint32_t g_dz_frame, g_dz_distance;
-static int64_t g_dz_sum;
+static uint32_t g_dz_frame;
+static uint32_t g_dz_interruptions;
+static TickType_t g_dz_last_log;
+static uint16_t g_dz_last_measured_candidate;
+static Cpu0SegmentAccumulator g_dz_segment = {.target_um = AUTO_DZ_METRE_UM};
 static int32_t g_dz_values[AUTO_DZ_SEGMENTS];
 static Cpu0SegmentWindow g_dz_window = {
     .values = g_dz_values, .capacity = AUTO_DZ_SEGMENTS
@@ -454,32 +458,30 @@ static Cpu0SegmentWindow g_dz_window = {
 static void auto_dz_reset_window(void)
 {
     g_dz_window = (Cpu0SegmentWindow){.values = g_dz_values, .capacity = AUTO_DZ_SEGMENTS};
-    g_dz_distance = 0U;
-    g_dz_sum = 0;
+    g_dz_segment.distance_um = 0U;
+    g_dz_segment.weighted_sum = 0;
 }
 
 static void auto_dz_measure(uint32_t distance_um, int32_t thickness)
 {
     /* Split DMA frames at metre boundaries to accumulate exactly 100 one-metre means. */
     while (distance_um != 0U) {
-        uint32_t part = AUTO_DZ_METRE_UM - g_dz_distance;
-        if (part > distance_um) part = distance_um;
-        g_dz_sum += (int64_t)part * thickness;
-        g_dz_distance += part;
-        distance_um -= part;
-        if (g_dz_distance != AUTO_DZ_METRE_UM) continue;
-        int32_t cv = 0, a = 0;
+        int32_t average, cv = 0, a = 0;
+        if (!cpu0_segment_accumulate(&g_dz_segment, &distance_um, thickness, &average)) return;
         uint32_t ready = 0U;
-        cpu0_segment_window_add(&g_dz_window, (int32_t)(g_dz_sum / AUTO_DZ_METRE_UM),
-                               FrontCalibration, &cv, &a, &ready);
-        g_dz_sum = 0;
-        g_dz_distance = 0U;
+        cpu0_segment_window_add(&g_dz_window, average, FrontCalibration, &cv, &a, &ready);
+        if (!ready && g_dz_window.count % 10U == 0U) {
+            xil_printf("[AutoDZ] candidate=%u mm, progress=%u/100 m\r\n",
+                       (unsigned)g_auto_dz_trial_mm, (unsigned)g_dz_window.count);
+        }
         if (!ready) continue;
         cv /= 2; /* Match the single-core g_cv_1m scaling. */
         if (g_dz_window.sum > AUTO_DZ_SEGMENTS && cv < g_dz_best_cv) {
             g_dz_best = g_auto_dz_trial_mm;
             g_dz_best_cv = cv;
         }
+        xil_printf("[AutoDZ] candidate=%u mm, CV(x100)=%d, best=%u mm\r\n",
+                   (unsigned)g_auto_dz_trial_mm, (int)cv, (unsigned)g_dz_best);
         uint32_t next = (uint32_t)g_auto_dz_trial_mm + g_dz_step;
         g_auto_dz_trial_mm = next <= g_dz_max ? (uint16_t)next : 0U;
         g_dz_state = g_auto_dz_trial_mm != 0U ? DZ_WAIT_FIFO : DZ_RESTORE;
@@ -487,17 +489,33 @@ static void auto_dz_measure(uint32_t distance_um, int32_t thickness)
     }
 }
 
-static void auto_dz_service(uint32_t frame, uint32_t distance_um, int32_t thickness)
+static int auto_dz_wait_log_due(void)
+{
+    TickType_t now = xTaskGetTickCount();
+    if (now - g_dz_last_log < pdMS_TO_TICKS(5000U)) return 0;
+    g_dz_last_log = now;
+    return 1;
+}
+
+static void auto_dz_service(int runtime_valid, uint32_t frame, uint32_t distance_um,
+                            int32_t thickness)
 {
     if (g_dz_stop) {
         g_dz_stop = 0U;
         if (g_dz_state != DZ_IDLE) {
+            xil_printf("[AutoDZ] stopped, restoring configured deadzone\r\n");
             g_dz_best = 0U;
             g_auto_dz_trial_mm = 0U;
             g_dz_state = DZ_RESTORE;
         }
     }
     if (!g_auto_deadzone_start && g_dz_state == DZ_IDLE) return;
+    if (!runtime_valid && g_dz_state != DZ_IDLE && g_dz_state != DZ_RESTORE) {
+        xil_printf("[AutoDZ] CPU1 status expired, restoring configured deadzone\r\n");
+        g_dz_best = 0U;
+        g_auto_dz_trial_mm = 0U;
+        g_dz_state = DZ_RESTORE;
+    }
 
     volatile uint32_t *guard = cpu1_status_guard();
     uint32_t before = *guard;
@@ -505,20 +523,32 @@ static void auto_dz_service(uint32_t frame, uint32_t distance_um, int32_t thickn
     Cpu1ControlStatus status = *cpu1_status_snapshot();
     amp_barrier();
     if (!cpu1_snapshot_guard_valid(before, *guard) ||
-        status.version != CPU1_SNAPSHOT_VERSION) return;
+        status.version != CPU1_SNAPSHOT_VERSION) {
+        if (auto_dz_wait_log_due())
+            xil_printf("[AutoDZ] waiting for CPU1 snapshot, ABI=%u expected=%u\r\n",
+                       (unsigned)status.version, (unsigned)CPU1_SNAPSHOT_VERSION);
+        return;
+    }
 
     if (g_dz_state == DZ_RESTORE) {
-        if (status.active_deadzone_mm != DeadZoneLength) return;
+        if (status.active_deadzone_mm != DeadZoneLength) {
+            if (auto_dz_wait_log_due())
+                xil_printf("[AutoDZ] restoring: active=%u mm configured=%u mm\r\n",
+                           (unsigned)status.active_deadzone_mm, (unsigned)DeadZoneLength);
+            return;
+        }
         taskENTER_CRITICAL();
         RealTimeAutoDzRef = g_dz_best;
         g_auto_dz_ref_valid = g_dz_best != 0U;
         g_dz_state = DZ_IDLE;
         taskEXIT_CRITICAL();
+        xil_printf("[AutoDZ] finished: restored=%u mm, recommendation=%u mm\r\n",
+                   (unsigned)DeadZoneLength, (unsigned)g_dz_best);
         return;
     }
 
     float speed = (float)status.primary_speed_milli * 0.125663706f;
-    int speed_ok = status.ecat_state == 8U && (StateQuantity & 1U) &&
+    int speed_ok = runtime_valid && status.ecat_state == 8U && (StateQuantity & 1U) &&
         RatedSpeed != 0U && speed >= RatedSpeed * 900.0f && speed <= RatedSpeed * 1100.0f;
     g_auto_deadzone_start = 0U;
     if (g_dz_state == DZ_IDLE) {
@@ -526,31 +556,65 @@ static void auto_dz_service(uint32_t frame, uint32_t distance_um, int32_t thickn
         uint32_t lower = base > range ? base - range : 1U;
         uint32_t upper = base + range;
         if (upper > CPU1_AUTO_DZ_MAX_MM) upper = CPU1_AUTO_DZ_MAX_MM;
-        if (!speed_ok || !status.active_deadzone_mm || !DeadZoneLength ||
-            base == 0U || base > CPU1_AUTO_DZ_MAX_MM || step == 0U ||
-            (upper - lower) / step + 1U > 500U) return;
+        if (!speed_ok || !status.active_deadzone_mm || !DeadZoneLength) {
+            xil_printf("[AutoDZ] rejected: AL=0x%x run=%u status=%u speed(x10)=%u rated=%u FIFO=%u configured=%u\r\n",
+                       (unsigned)status.ecat_state, (unsigned)(StateQuantity & 1U),
+                       (unsigned)runtime_valid, (unsigned)(speed / 100.0f),
+                       (unsigned)RatedSpeed, (unsigned)status.active_deadzone_mm,
+                       (unsigned)DeadZoneLength);
+            return;
+        }
+        if (base == 0U || base > CPU1_AUTO_DZ_MAX_MM || step == 0U ||
+            (upper - lower) / step + 1U > 500U) {
+            xil_printf("[AutoDZ] rejected: base=%u step=%u range=%u mm\r\n",
+                       (unsigned)base, (unsigned)step, (unsigned)range);
+            return;
+        }
         AutoDeadzoneDiscardRef();
         g_dz_max = (uint16_t)upper;
         g_dz_step = (uint16_t)step;
         g_dz_best = 0U;
         g_dz_best_cv = INT32_MAX;
+        g_dz_interruptions = 0U;
+        g_dz_last_measured_candidate = 0U;
+        g_dz_last_log = xTaskGetTickCount();
         g_auto_dz_trial_mm = (uint16_t)lower;
         g_dz_state = DZ_WAIT_FIFO;
+        xil_printf("[AutoDZ] started: %u..%u mm, step=%u mm, %u candidates\r\n",
+                   (unsigned)lower, (unsigned)upper, (unsigned)step,
+                   (unsigned)((upper - lower) / step + 1U));
         return;
     }
     if (!speed_ok || status.active_deadzone_mm != g_auto_dz_trial_mm ||
         !status.fifo_deadzone_passed) {
         g_dz_state = DZ_WAIT_FIFO;
+        if (auto_dz_wait_log_due())
+            xil_printf("[AutoDZ] waiting: trial=%u active=%u FIFO passed=%u speed OK=%u speed(x10)=%u\r\n",
+                       (unsigned)g_auto_dz_trial_mm, (unsigned)status.active_deadzone_mm,
+                       (unsigned)status.fifo_deadzone_passed, (unsigned)speed_ok,
+                       (unsigned)(speed / 100.0f));
         return;
     }
     if (g_dz_state == DZ_WAIT_FIFO) {
         auto_dz_reset_window();
         g_dz_frame = frame;
         g_dz_state = DZ_MEASURE;
+        if (g_dz_last_measured_candidate != g_auto_dz_trial_mm) {
+            g_dz_last_measured_candidate = g_auto_dz_trial_mm;
+            xil_printf("[AutoDZ] measuring: candidate=%u mm, target=100 m\r\n",
+                       (unsigned)g_auto_dz_trial_mm);
+        }
         return;
     }
+    if (auto_dz_wait_log_due())
+        xil_printf("[AutoDZ] measuring: candidate=%u mm, progress=%u/100 m, DMA frame=%u, window resets=%u\r\n",
+                   (unsigned)g_auto_dz_trial_mm, (unsigned)g_dz_window.count,
+                   (unsigned)g_dz_frame, (unsigned)g_dz_interruptions);
     if (distance_um == 0U || frame == g_dz_frame) return;
-    if (frame - g_dz_frame != 1U || thickness <= 0) auto_dz_reset_window();
+    if (frame - g_dz_frame != 1U || thickness <= 0) {
+        ++g_dz_interruptions;
+        auto_dz_reset_window();
+    }
     g_dz_frame = frame;
     if (thickness > 0) auto_dz_measure(distance_um, thickness);
 }
@@ -586,17 +650,31 @@ void cpu0_modbus_compat_update(void)
                 g_calibration_status = next_status;
         }
     }
-    Cpu0RealtimeSnapshot runtime;
-    int runtime_valid = cpu0_realtime_snapshot_read(&runtime);
+    static Cpu0RealtimeSnapshot runtime;
+    static TickType_t runtime_last_change;
+    static uint8_t runtime_seen;
+    Cpu0RealtimeSnapshot latest;
+    TickType_t now = xTaskGetTickCount();
+    int runtime_read_ok = cpu0_realtime_snapshot_read(&latest);
+    if (runtime_read_ok) {
+        if (!runtime_seen || latest.status_sequence != runtime.status_sequence)
+            runtime_last_change = now;
+        runtime = latest;
+        runtime_seen = 1U;
+    }
+    int runtime_valid = runtime_seen && now - runtime_last_change < pdMS_TO_TICKS(100U);
     if (runtime_valid) {
         RealTimeTG = runtime.thickness_raw > 65535U
             ? 0U : (USHORT)runtime.thickness_raw;
         RealTimeTGDistance = runtime.output_thickness_um > 65535U
             ? 65535U : (USHORT)runtime.output_thickness_um;
-        RealTimeAlarmStatus = runtime.alarm_bits > 65535U
-            ? 65535U : (USHORT)runtime.alarm_bits;
     }
-    g_adc_ch0_avg = (int32_t)status->thickness_raw;
+    if (!runtime_valid || now - g_last_quality_frame_tick >= pdMS_TO_TICKS(100U))
+        g_cpu0_quality_alarm_bits = 0U;
+    RealTimeAlarmStatus = (USHORT)((runtime_valid ?
+        runtime.alarm_bits & (CPU0_ALARM_D | CPU0_ALARM_ENC) : 0U) | g_cpu0_quality_alarm_bits);
+    RealTimeDValue = runtime_valid ? (USHORT)(int16_t)runtime.realtime_d_value : 0U;
+    g_adc_ch0_avg = runtime_valid ? (int32_t)runtime.thickness_raw : 0;
     if (g_weight_cal_status == WEIGHT_CAL_RUNNING &&
         xTaskGetTickCount() - g_weight_cal_last_motion >= pdMS_TO_TICKS(30000U))
         g_weight_cal_status = WEIGHT_CAL_FAIL_TIMEOUT;
@@ -670,7 +748,7 @@ void cpu0_modbus_compat_update(void)
             /* 点表称为5m，单核实际使用5m段结果，保持该兼容语义。 */
             g_cv_5m = quality.cv_5m_raw;
             g_cv_10m = quality.cv_10m_raw;
-            g_cv_full = quality.cv_full_raw;
+            g_cv_full = quality.cv_full;
             g_cv_100m_sliding = quality.cv_full;
             g_raw_cv_full = quality.cv_full_raw;
             g_a_1m = quality.a_1m;
@@ -693,13 +771,15 @@ void cpu0_modbus_compat_update(void)
             }
             quality.thickness_raw = snapshot.average - (int32_t)ZeroVoltage;
             quality.thickness_deviation = snapshot.average - (int32_t)FrontCalibration;
-            Cpu0RealtimeSnapshot control;
-            if (cpu0_realtime_snapshot_read(&control)) {
-                cpu0_ch1_spectrum_service(control.primary_speed_milli);
+            if (runtime_valid) {
+                const Cpu0RealtimeSnapshot control = runtime;
+                if (runtime_read_ok)
+                    cpu0_ch1_spectrum_service(control.primary_speed_milli);
                 quality.position_mm = control.position_mm;
                 quality.speed_milli = control.primary_speed_milli;
                 quality.velocity_rpm_milli = control.primary_speed_milli;
-                quality.alarm_bits = control.alarm_bits;
+                quality.alarm_bits = (control.alarm_bits & (CPU0_ALARM_D | CPU0_ALARM_ENC)) |
+                    g_cpu0_quality_alarm_bits;
                 quality.d_alarm_value = control.d_alarm_value;
                 /* 单核使用 40 mm 罗拉周长，RPM 转 m/min 后再放大 1000。 */
                 quality.line_speed_milli = (uint32_t)
@@ -747,49 +827,56 @@ void cpu0_modbus_compat_update(void)
                             if (d_value > 32767) d_value = 32767;
                             RealTimeDAlarm = (USHORT)(int16_t)d_value;
                         }
-                        RealTimeAlarmStatus = local_alarm_bits > 65535U ?
-                            65535U : (USHORT)local_alarm_bits;
+                        g_last_quality_frame_tick = xTaskGetTickCount();
+                        g_cpu0_quality_alarm_bits = local_alarm_bits &
+                            (CPU0_ALARM_STOP | CPU0_ALARM_TG | CPU0_ALARM_AS | CPU0_ALARM_CV | CPU0_ALARM_TP2);
+                        RealTimeAlarmStatus = (USHORT)local_alarm_bits;
                     }
-                    if (control.primary_speed_milli != 0U && (StateQuantity & 1U) != 0U) {
-                        g_quality_distance_milli += quality.frame_distance_milli;
-                    cpu0_segment_add(&g_segment_1m, &g_segment_window_1m,
-                                     quality.thickness_raw,
-                                     FrontCalibration, &quality.cv_1m_raw,
-                                     &quality.a_1m, &quality.window_1m_ready,
-                                     quality.cv_history_1m, quality.a_history_1m,
-                                     &quality.history_index_1m, 2U);
-                    cpu0_segment_add(&g_segment_5m, &g_segment_window_5m,
-                                     quality.thickness_raw,
-                                     FrontCalibration, &quality.cv_5m_raw,
-                                     &quality.a_5m, &quality.window_5m_ready,
-                                     quality.cv_history_5m, quality.a_history_5m,
-                                     &quality.history_index_5m, 2U);
-                    cpu0_segment_add(&g_segment_10m, &g_segment_window_10m,
-                                     quality.thickness_raw,
-                                     FrontCalibration, &quality.cv_10m_raw,
-                                     &quality.a_10m, &quality.window_10m_ready,
-                                     quality.cv_history_10m, quality.a_history_10m,
-                                     &quality.history_index_10m, 1U);
-                    if (quality.window_1m_ready)
-                        quality.window_1m_count = g_segment_window_1m.capacity;
-                    if (quality.window_5m_ready)
-                        quality.window_5m_count = g_segment_window_5m.capacity;
-                    if (quality.window_10m_ready)
-                        quality.window_10m_count = g_segment_window_10m.capacity;
+                    int valid_thickness = quality.thickness_raw >= 0 && quality.thickness_raw <= 10000;
+                    if (control.primary_speed_milli != 0U && (StateQuantity & 1U) != 0U &&
+                        valid_thickness) {
+                        cpu0_segment_add(&g_segment_1m, &g_segment_window_1m,
+                                         quality.frame_distance_milli,
+                                         quality.thickness_raw,
+                                         FrontCalibration, &quality.cv_1m_raw,
+                                         &quality.a_1m, &quality.window_1m_ready,
+                                         quality.cv_history_1m, quality.a_history_1m,
+                                         &quality.history_index_1m, 2U);
+                        cpu0_segment_add(&g_segment_5m, &g_segment_window_5m,
+                                         quality.frame_distance_milli,
+                                         quality.thickness_raw,
+                                         FrontCalibration, &quality.cv_5m_raw,
+                                         &quality.a_5m, &quality.window_5m_ready,
+                                         quality.cv_history_5m, quality.a_history_5m,
+                                         &quality.history_index_5m, 2U);
+                        cpu0_segment_add(&g_segment_10m, &g_segment_window_10m,
+                                         quality.frame_distance_milli,
+                                         quality.thickness_raw,
+                                         FrontCalibration, &quality.cv_10m_raw,
+                                         &quality.a_10m, &quality.window_10m_ready,
+                                         quality.cv_history_10m, quality.a_history_10m,
+                                         &quality.history_index_10m, 1U);
+                        if (quality.window_1m_ready)
+                            quality.window_1m_count = g_segment_window_1m.capacity;
+                        if (quality.window_5m_ready)
+                            quality.window_5m_count = g_segment_window_5m.capacity;
+                        if (quality.window_10m_ready)
+                            quality.window_10m_count = g_segment_window_10m.capacity;
                     }
-                    if (control.primary_speed_milli != 0U && (StateQuantity & 1U) != 0U) {
+                    if (control.primary_speed_milli != 0U && (StateQuantity & 1U) != 0U &&
+                        valid_thickness) {
                         g_full_distance_milli += quality.frame_distance_milli;
                         g_full_raw_sum += quality.thickness_raw;
                         g_full_raw_sum_sq += (int64_t)quality.thickness_raw * quality.thickness_raw;
                         g_full_deviation_sum += quality.thickness_deviation;
                         ++g_full_count;
-                        if (g_full_distance_milli >= 100000U) {
+                        if (g_full_distance_milli >= 100000000U) {
                             cpu0_calc_cv_a(g_full_raw_sum, g_full_raw_sum_sq, g_full_count,
                                            g_full_deviation_sum, FrontCalibration,
                                            &quality.cv_full_raw, &quality.a_full);
+                            quality.cv_full = cpu0_cv_display(quality.cv_full_raw, &g_full_cv_ema);
                             g_full_stats_valid = 1U;
-                            quality.cv_history[quality.history_index] =
-                                quality.cv_full_raw < 0 ? 0U : (uint16_t)quality.cv_full_raw;
+                            quality.cv_history[quality.history_index] = (uint16_t)quality.cv_full;
                             quality.a_history[quality.history_index] =
                                 quality.a_full < -32768 ? -32768 : (quality.a_full > 32767 ? 32767 : (int16_t)quality.a_full);
                             quality.history_index = (uint8_t)((quality.history_index + 1U) % CPU0_QUALITY_HISTORY_SIZE);
@@ -810,7 +897,7 @@ void cpu0_modbus_compat_update(void)
             cpu0_quality_snapshot_publish(&quality);
         }
     }
-    auto_dz_service(dz_frame, dz_distance_um, dz_thickness);
+    auto_dz_service(runtime_valid, dz_frame, dz_distance_um, dz_thickness);
 }
 
     /* Modbus 业务寄存器的 CPU0 镜像；后续由 EEPROM/网页配置统一更新。 */

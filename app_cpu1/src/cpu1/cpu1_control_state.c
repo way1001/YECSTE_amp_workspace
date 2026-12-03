@@ -16,7 +16,6 @@ DEF_U16(InchingCompCoeff); DEF_U16(WeightAdjustmentCoefficient); DEF_U16(CreepCo
 DEF_U16(RatedSpeed); DEF_U16(CreepSpeed); DEF_U16(InchingSpeed);
 float upper_slope = 1.0f, upper_intercept = 0.0f, lower_slope = 1.0f, lower_intercept = 0.0f;
 float g_front_tension_ratio = 1.0f;
-volatile uint8_t g_stop_signal = 0U;
 Cpu1AlarmState g_alarm_status = {0};
 volatile Cpu1CalibrationStatus g_cpu1_calibration_status = CPU1_CALIB_IDLE;
 volatile Cpu1CalibrationType g_cpu1_calibration_type = CPU1_CALIB_TYPE_RATED;

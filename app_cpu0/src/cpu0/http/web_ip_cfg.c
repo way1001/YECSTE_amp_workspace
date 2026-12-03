@@ -28,7 +28,6 @@ extern struct {
   uint8_t valid;
 } saved_addr;
 extern EventGroupHandle_t xLWIP_EventGroup;
-extern u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
 
 extern u16 TGCalibrationZero, TGCalibrationCeiling, TGCalibrationFloor,
     ZeroVoltage;
@@ -682,6 +681,7 @@ static const char *cgi_tgcali(int idx, int n, char *pc[], char *pv[]) {
       int index = 0;
       u16 eeprom_addr = 0x00;
       int modbus_eeprom_index = 0;
+      u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
       memset(WriteBuffer, 0, sizeof(WriteBuffer)); // 清空缓冲区，防止脏数据
 
       // 1. 确定对应变量的EEPROM存储地址（需和device_data_init读取地址一致）
@@ -707,7 +707,7 @@ static const char *cgi_tgcali(int idx, int n, char *pc[], char *pv[]) {
       WriteBuffer[index++] = (u8)((u16)current_tg_value & 0xFF);
       WriteBuffer[index++] = (u8)((u16)current_tg_value >> 8);
 
-      int eeprom_status = EepromWriteData(index);
+      int eeprom_status = EepromWriteData(WriteBuffer, index);
       if (eeprom_status == XST_SUCCESS) {
 
         usSRegHoldEEPROMBuf[modbus_eeprom_index] = current_tg_value;
@@ -765,6 +765,7 @@ static const char *cgi_sensorcali(int idx, int n, char *pc[], char *pv[]) {
     SensorCalibrationCurrent = sensor_config.realtime_voltage;
 
     int index = 0;
+    u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
     memset(WriteBuffer, 0, sizeof(WriteBuffer)); // 清空缓冲区，防止脏数据
 
     WriteBuffer[index++] = (u8)(0x101E >> 8);
@@ -774,7 +775,7 @@ static const char *cgi_sensorcali(int idx, int n, char *pc[], char *pv[]) {
     WriteBuffer[index++] = (u8)((u16)SensorCalibrationCurrent & 0xFF);
     WriteBuffer[index++] = (u8)((u16)SensorCalibrationCurrent >> 8);
 
-    int eeprom_status = EepromWriteData(index);
+    int eeprom_status = EepromWriteData(WriteBuffer, index);
     if (eeprom_status == XST_SUCCESS) {
 
       usSRegHoldEEPROMBuf[15] = SensorCalibrationCurrent;
@@ -1220,6 +1221,7 @@ static const char *cgi_setevenness(int idx, int n, char *pc[], char *pv[]) {
     usSRegHoldEEPROMBuf[modbus_eeprom_index++] = SampleLength;
     int index = 0;
     u16 initialAddress = 0x1000; // 牵伸倍数存储的起始地址（与原有代码一致）
+    u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
     memset(WriteBuffer, 0, sizeof(WriteBuffer)); // 清空写入缓冲区，防止脏数据
 
     // 1. 写入 EEPROM 目标地址（高位在前，低位在后）
@@ -1262,7 +1264,7 @@ static const char *cgi_setevenness(int idx, int n, char *pc[], char *pv[]) {
 
     // 5. 调用 EEPROM
     // 写函数，完成写入（仅写入必要的牵伸倍数数据，无需重写整个页）
-    int EepromStatus = EepromWriteData(index);
+    int EepromStatus = EepromWriteData(WriteBuffer, index);
     if (EepromStatus == XST_SUCCESS) {
       xil_printf("[Web] 牵伸倍数数据成功写入 EEPROM 地址 0x%04X\n",
                  initialAddress);
@@ -1368,6 +1370,7 @@ static const char *cgi_setip(int idx, int n, char *pc[], char *pv[]) {
   uint16_t eeprom_target_addr = 0x100; /* 与加载地址一致 */
   uint16_t eeprom_addr_be = htons(eeprom_target_addr); /* 大端序存储地址 */
 
+  u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
   memset(WriteBuffer, 0, sizeof(WriteBuffer)); /* 清空缓冲区 */
   memcpy(WriteBuffer, &eeprom_addr_be, 2); /* 前2字节：EEPROM地址（大端序） */
   memcpy(WriteBuffer + 2, &ip.addr, 4);  /* IP地址（网络字节序） */
@@ -1375,7 +1378,7 @@ static const char *cgi_setip(int idx, int n, char *pc[], char *pv[]) {
   memcpy(WriteBuffer + 10, &gw.addr, 4); /* 网关（网络字节序） */
 
   /* 写入EEPROM（14字节：2字节地址 + 12字节IP配置） */
-  if (EepromWriteData(14) == XST_SUCCESS) {
+  if (EepromWriteData(WriteBuffer, 14) == XST_SUCCESS) {
     /* 立即应用新IP配置 */
     netif_set_addr(&server_netif, ip_2_ip4(&ip), ip_2_ip4(&msk), ip_2_ip4(&gw));
 
@@ -1639,13 +1642,14 @@ static const char *cgi_setquality(int idx, int n, char *pc[], char *pv[]) {
   _Static_assert(sizeof(values) <= PAGE_SIZE, "Quality parameters fit one EEPROM page");
   _Static_assert(sizeof(values) / sizeof(values[0]) == sizeof(targets) / sizeof(targets[0]),
                  "Quality EEPROM and live mappings agree");
+  u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
   WriteBuffer[0] = 0x10;
   WriteBuffer[1] = 0x60;
   for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
     WriteBuffer[2U + i * 2U] = (u8)values[i];
     WriteBuffer[3U + i * 2U] = (u8)(values[i] >> 8);
   }
-  if (EepromWriteData(2U + sizeof(values)) != XST_SUCCESS)
+  if (EepromWriteData(WriteBuffer, 2U + sizeof(values)) != XST_SUCCESS)
     return cgi_text_response("Quality configuration EEPROM write failed");
 
   for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
@@ -1828,6 +1832,7 @@ static const char *cgi_setspeed(int idx, int n, char *pc[], char *pv[]) {
   // 5. 参考 cgi_tgcali 实现 EEPROM 写入逻辑（仅参数验证通过时执行）
   if (need_write_eeprom) {
     int index = 0;
+    u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
     memset(WriteBuffer, 0, sizeof(WriteBuffer)); // 清空缓冲区，防止脏数据
 
     // 5.1 拼接 EEPROM 目标地址（高字节在前，低字节在后，参考 cgi_tgcali）
@@ -1860,7 +1865,7 @@ static const char *cgi_setspeed(int idx, int n, char *pc[], char *pv[]) {
     usSRegHoldEEPROMBuf[diameter_modbus_index] = u16_diameter;
 
     // 5.4 调用 EepromWriteData 写入 EEPROM
-    int eeprom_status = EepromWriteData(index);
+    int eeprom_status = EepromWriteData(WriteBuffer, index);
     if (eeprom_status == XST_SUCCESS) {
       xil_printf("[Web] 转速配置成功写入EEPROM地址 0x%04X（共%d字节）\n",
                  eeprom_addr, index);

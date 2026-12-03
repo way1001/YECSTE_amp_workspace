@@ -16,7 +16,7 @@ int Eeprom_Init(void);
 
 int IicEepromExample();
 
-int EepromWriteData(u16 ByteCount);
+int EepromWriteData(u8 *buffer, u16 byte_count);
 
 int EepromReadData(u16 Address, u8 *BufferPtr, u16 ByteCount);
 

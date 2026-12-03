@@ -54,7 +54,6 @@ USHORT usSRegHoldBuf[S_REG_HOLDING_NREGS];
 USHORT usSRegHoldEEPROMStart = S_REG_HOLDING_EEPROM_START;
 USHORT usSRegHoldEEPROMBuf[S_REG_HOLDING_EEPROM_NREGS];
 
-extern u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
 extern u16 RearDraft, TotalDraftMultiple, DeadZoneLength, MagnificationRatio,
     SpeedRefType, ServoSpeedRatio, WorkingMode, CalibrationLength, SampleLength,
     TGCalibrationZero, TGCalibrationCeiling, TGCalibrationFloor, ZeroVoltage;
@@ -217,12 +216,13 @@ extern void initialize_calibration();
  */
 static void save_single_to_eeprom(u16 eeprom_addr, int modbus_idx, u16 value,
                                   u16 *target_var) {
+  u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
   WriteBuffer[0] = (u8)(eeprom_addr >> 8);
   WriteBuffer[1] = (u8)(eeprom_addr);
   WriteBuffer[2] = (u8)(value & 0xFF);
   WriteBuffer[3] = (u8)(value >> 8);
 
-  if (EepromWriteData(4) == XST_SUCCESS) {
+  if (EepromWriteData(WriteBuffer, 4) == XST_SUCCESS) {
     usSRegHoldEEPROMBuf[modbus_idx] = value;
     if (target_var) {
       *target_var = value;
@@ -936,11 +936,12 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
             usSRegHoldEEPROMBuf[36] = newCoeffU16; // 索引 36 对应调节系数
 
             // 写入 EEPROM 地址 0x1048
+            u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
             WriteBuffer[0] = 0x10;
             WriteBuffer[1] = 0x48;
             WriteBuffer[2] = (uint8_t)(newCoeffU16 & 0xFF);
             WriteBuffer[3] = (uint8_t)(newCoeffU16 >> 8);
-            if (EepromWriteData(4) == XST_SUCCESS) {
+            if (EepromWriteData(WriteBuffer, 4) == XST_SUCCESS) {
               xil_printf("[Modbus] 普通重量系数更新：%d → %d\n", measured,
                          newCoeffU16);
             } else {
@@ -979,12 +980,13 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
             usSRegHoldEEPROMBuf[64] = newCoeffU16; // 索引 64 对应地址 0x1080
 
             // 写入 EEPROM 地址 0x1080
+            u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
             WriteBuffer[0] = 0x10;
             WriteBuffer[1] = 0x80;
             WriteBuffer[2] = (uint8_t)(newCoeffU16 & 0xFF);
             WriteBuffer[3] = (uint8_t)(newCoeffU16 >> 8);
 
-            if (EepromWriteData(4) == XST_SUCCESS) {
+            if (EepromWriteData(WriteBuffer, 4) == XST_SUCCESS) {
               xil_printf("[Modbus] 第一段启动系数更新：→ %d\n", newCoeffU16);
             } else {
               xil_printf("[Modbus] EEPROM 写入失败（0x1080）\n");
@@ -1016,11 +1018,12 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
             usSRegHoldEEPROMBuf[30] = newCoeffU16; // 索引 30
 
             // 写入 EEPROM 地址 0x103C
+            u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
             WriteBuffer[0] = 0x10;
             WriteBuffer[1] = 0x3C;
             WriteBuffer[2] = (uint8_t)(newCoeffU16 & 0xFF);
             WriteBuffer[3] = (uint8_t)(newCoeffU16 >> 8);
-            if (EepromWriteData(4) == XST_SUCCESS) {
+            if (EepromWriteData(WriteBuffer, 4) == XST_SUCCESS) {
               xil_printf("[Modbus] 启动段系数更新：%.3f → %.3f\n", oldCoeff,
                          newCoeff);
             } else {
@@ -1054,11 +1057,12 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
             usSRegHoldEEPROMBuf[31] = newCoeffU16; // 索引 31
 
             // 写入 EEPROM 地址 0x103E
+            u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
             WriteBuffer[0] = 0x10;
             WriteBuffer[1] = 0x3E;
             WriteBuffer[2] = (uint8_t)(newCoeffU16 & 0xFF);
             WriteBuffer[3] = (uint8_t)(newCoeffU16 >> 8);
-            if (EepromWriteData(4) == XST_SUCCESS) {
+            if (EepromWriteData(WriteBuffer, 4) == XST_SUCCESS) {
               xil_printf("[Modbus] 停止段系数更新：%.3f → %.3f\n", oldCoeff,
                          newCoeff);
             } else {
@@ -1098,11 +1102,12 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
             InchingCompCoeff = newCoeffU16;
             usSRegHoldEEPROMBuf[68] = newCoeffU16; /* EEPROM 索引 68 → 0x1088 */
 
+            u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
             WriteBuffer[0] = 0x10;
             WriteBuffer[1] = 0x88;
             WriteBuffer[2] = (uint8_t)(newCoeffU16 & 0xFF);
             WriteBuffer[3] = (uint8_t)(newCoeffU16 >> 8);
-            if (EepromWriteData(4) == XST_SUCCESS) {
+            if (EepromWriteData(WriteBuffer, 4) == XST_SUCCESS) {
               xil_printf("[Modbus] 寸行段系数更新：%.3f → %.3f\n", oldCoeff,
                          newCoeff);
             } else {
@@ -1139,11 +1144,12 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
             CreepCompCoeff = newCoeffU16;
             usSRegHoldEEPROMBuf[69] = newCoeffU16; /* EEPROM 索引 69 → 0x108A */
 
+            u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
             WriteBuffer[0] = 0x10;
             WriteBuffer[1] = 0x8A;
             WriteBuffer[2] = (uint8_t)(newCoeffU16 & 0xFF);
             WriteBuffer[3] = (uint8_t)(newCoeffU16 >> 8);
-            if (EepromWriteData(4) == XST_SUCCESS) {
+            if (EepromWriteData(WriteBuffer, 4) == XST_SUCCESS) {
               xil_printf("[Modbus] 低速段系数更新：%.3f → %.3f\n", oldCoeff,
                          newCoeff);
             } else {
@@ -1290,36 +1296,13 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
     /* write current register values with new values from the protocol stack. */
     case MB_REG_WRITE:
       while (usNRegs > 0) {
-        pusRegHoldingEEPROMBuf[iRegIndex] = *pucRegBuffer++ << 8;
-        pusRegHoldingEEPROMBuf[iRegIndex] |= *pucRegBuffer++;
-        g_usLastEEPROMIndex = iRegIndex; // 同步更新最后下标
+        u16 value = (u16)*pucRegBuffer++ << 8;
+        value |= *pucRegBuffer++;
         u16 writeAddress = 0x1000 + iRegIndex * 2;
-        if (iRegIndex == 4) {
-          // 拿到新值
-          u16 new_value = pusRegHoldingEEPROMBuf[iRegIndex];
-          // 拿到旧值（全局变量里当前的值）
-          u16 old_value = DeadZoneLength;
-
-          // 新值 != 旧值：只更新 CPU0 参数镜像，CPU1 在控制上下文应用。
-          if (new_value != old_value) {
-            xil_printf(
-                "[Modbus] DeadZoneLength 已变化：%d → %d，发布 CPU1 命令\r\n",
-                old_value, new_value);
-            DeadZoneLength = new_value;
-          }
-        }
-        WriteBuffer[0] = (u8)(writeAddress >> 8);
-        WriteBuffer[1] = (u8)(writeAddress);
-
-        WriteBuffer[2] = (u8)(pusRegHoldingEEPROMBuf[iRegIndex] & 0xFF);
-        WriteBuffer[3] = (u8)(pusRegHoldingEEPROMBuf[iRegIndex] >> 8);
-
-        EepromWriteData(4); // todo return wirte value to var
-
-        if (iRegIndex != 4) {
-          assignValue(writeAddress, iRegIndex);
-        }
-
+        u8 buffer[] = {(u8)(writeAddress >> 8), (u8)writeAddress, (u8)value, (u8)(value >> 8)};
+        if (EepromWriteData(buffer, sizeof(buffer)) != XST_SUCCESS) return MB_EIO;
+        assignValueAll(writeAddress, iRegIndex, value);
+        g_usLastEEPROMIndex = iRegIndex;
         iRegIndex++;
         usNRegs--;
       }

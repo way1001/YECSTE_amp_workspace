@@ -19,14 +19,32 @@ u16 BackRollerRatedSpeedCal = 1000U;
 u16 BackRollerCreepSpeedCal = 1000U;
 u16 BackRollerInchingSpeedCal = 1000U;
 uint32_t g_cpu1_trial_deadzone_mm;
+uint32_t g_cpu1_quality_alarm_bits;
+extern u16 StartCompCoeff, StopCompCoeff, FirstStageStartCompCoeff, InchingCompCoeff, CreepCompCoeff, TGMinSpeed, DValue;
 
 void cpu1_params_sync(void)
 {
     static uint8_t logged;
     static uint32_t last_sequence;
     Cpu1ControlCommand command;
-    if (!cpu1_command_snapshot_read(&command) || command.sequence == last_sequence) return;
+    static uint32_t stale_cycles;
+    if (!cpu1_command_snapshot_read(&command) || command.sequence == last_sequence) {
+        if (stale_cycles < 100U && ++stale_cycles == 100U) {
+            g_cpu1_quality_alarm_bits = 0U;
+            g_cpu1_trial_deadzone_mm = 0U;
+        }
+        return;
+    }
+    stale_cycles = 0U;
     last_sequence = command.sequence;
+    StartCompCoeff = (u16)command.start_comp_coeff;
+    StopCompCoeff = (u16)command.stop_comp_coeff;
+    FirstStageStartCompCoeff = (u16)command.first_stage_start_comp_coeff;
+    InchingCompCoeff = (u16)command.inching_comp_coeff;
+    CreepCompCoeff = (u16)command.creep_comp_coeff;
+    TGMinSpeed = (u16)command.tg_min_speed;
+    DValue = (u16)command.d_value;
+    g_cpu1_quality_alarm_bits = command.quality_alarm_bits & 0x3DU;
     BackRollerRatedSpeed = (u16)command.back_roller_rated_speed;
     BackRollerCreepSpeed = (u16)command.back_roller_creep_speed;
     BackRollerInchingSpeed = (u16)command.back_roller_inching_speed;

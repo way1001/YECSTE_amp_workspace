@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include "amp_shared.h"
 
-#define CPU1_SNAPSHOT_VERSION 6U
+#define CPU1_SNAPSHOT_VERSION 7U
 #define CPU1_AUTO_DZ_MAX_MM 2000U
 #define CPU1_SNAPSHOT_MAGIC 0x43503153U
 #define CPU1_COMMAND_BASE (AMP_SHARED_BASE + 0x80U)
@@ -47,6 +47,15 @@ typedef struct {
     uint32_t front_tens_fixed_gear;
     uint32_t front_tens_change_gear_a;
     uint32_t trial_deadzone_mm;
+    uint32_t start_comp_coeff;
+    uint32_t stop_comp_coeff;
+    uint32_t first_stage_start_comp_coeff;
+    uint32_t inching_comp_coeff;
+    uint32_t creep_comp_coeff;
+    uint32_t tg_min_speed;
+    uint32_t d_value;
+    uint32_t quality_alarm_bits;
+
 } Cpu1ControlCommand;
 
 typedef struct {
@@ -76,12 +85,13 @@ typedef struct {
     int32_t speed_cal_voltage;
     uint32_t active_deadzone_mm;
     uint32_t fifo_deadzone_passed;
+    int32_t realtime_d_value;
 } Cpu1ControlStatus;
 
-_Static_assert(sizeof(Cpu1ControlCommand) == 140, "command ABI");
+_Static_assert(sizeof(Cpu1ControlCommand) == 172, "command ABI");
 _Static_assert(CPU1_COMMAND_BASE + sizeof(Cpu1ControlCommand) <= CPU1_COMMAND_GUARD_BASE,
                "command fits before guard");
-_Static_assert(sizeof(Cpu1ControlStatus) == 104, "status ABI");
+_Static_assert(sizeof(Cpu1ControlStatus) == 108, "status ABI");
 
 typedef struct {
     volatile uint32_t command_guard;
@@ -90,7 +100,7 @@ typedef struct {
     Cpu1ControlStatus status;
 } Cpu1EcatSnapshot;
 
-_Static_assert(sizeof(Cpu1EcatSnapshot) == 252, "snapshot ABI");
+_Static_assert(sizeof(Cpu1EcatSnapshot) == 288, "snapshot ABI");
 
 static inline void cpu1_snapshot_write_begin(volatile uint32_t *guard, uint32_t sequence)
 {
