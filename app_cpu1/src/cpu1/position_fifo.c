@@ -508,12 +508,12 @@ bool process1msAndOutput(volatile PositionFIFO *queue, int16_t current_voltage,
     return false;
 
   // ========== 1. 位移计算 ==========
-  // uint32_t curr_pulse = Xil_In32(ENC_POSITION);
-  // double frame_end_abs = getEncoderDeltaMm(queue, curr_pulse);
+  uint32_t curr_pulse = Xil_In32(ENC_POSITION);
+  double frame_end_abs = getEncoderDeltaMm(queue, curr_pulse);
 
-  /* Test input: 3385 mm/s. Use the same double accumulator as the encoder. */
-  queue->total_accumulated_mm += 3385.0 * dt_us / 1000000.0;
-  double frame_end_abs = queue->total_accumulated_mm;
+  // /* Test input: 3385 mm/s. Use the same double accumulator as the encoder. */
+  // queue->total_accumulated_mm += 3385.0 * dt_us / 1000000.0;
+  // double frame_end_abs = queue->total_accumulated_mm;
 
   if (queue->totalPositionSamples == 0) {
     queue->logical_origin_mm = frame_end_abs;
