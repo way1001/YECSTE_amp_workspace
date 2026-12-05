@@ -83,6 +83,7 @@ void cpu0_publish_command(void)
     taskENTER_CRITICAL();
     command->speed_cal_request = g_speed_cal_request;
     command->speed_cal_options = g_speed_cal_options;
+    command->state_quantity = StateQuantity;
     taskEXIT_CRITICAL();
     command->rear_draft = RearDraft;
     command->t1_diameter = T1Diameter;
@@ -99,7 +100,6 @@ void cpu0_publish_command(void)
     command->d_value = DValue;
     command->quality_alarm_bits = g_cpu0_quality_alarm_bits;
     command->magnification_permille = MagnificationRatio;
-    command->state_quantity = StateQuantity;
     command->rollers_tratio = cpu0_rollers_tratio;
     command->rollers_diameter = cpu0_rollers_diameter;
     command->rated_speed = RatedSpeed;

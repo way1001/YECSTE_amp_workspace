@@ -1607,6 +1607,9 @@ static const char *cgi_setquality(int idx, int n, char *pc[], char *pv[]) {
   if (update_count == 0)
     return cgi_text_response("No valid parameters to update");
 
+  if (new_config.total_monitor_switch && get_weight_calibration_status() == WEIGHT_CAL_RUNNING)
+    return cgi_text_response("Total monitoring is disabled during weight calibration");
+
   uint16_t values[] = {
       new_config.tg_monitor_switch,
       new_config.tg_min_distance,

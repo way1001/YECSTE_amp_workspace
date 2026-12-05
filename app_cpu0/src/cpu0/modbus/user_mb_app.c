@@ -193,7 +193,6 @@ extern void start_speed_calibration(CalibrationType_t type);
 extern CalibrationStatus_t get_speed_calibration_status(void);
 extern int32_t get_speed_calibration_result(void);
 extern void reset_speed_calibration(void);
-extern int SetStateQuantity(u16 state);
 
 volatile uint8_t g_cal_current_stage = 0; // 0~4，全部完成时保持为4
 volatile uint8_t g_cal_global_status =
@@ -742,7 +741,6 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
         case MB_REG_RATED_SPEED_CAL_START:
           if (usRegValue == 1) {
             if (g_calibration_status != CALIB_RUNNING) {
-              SetStateQuantity(0);
               start_speed_calibration(CALIB_TYPE_RATED);
               g_cal_global_status = 1;
               xil_printf("[Modbus] 额定速度标定启动\r\n");
@@ -755,7 +753,6 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
         case MB_REG_HIGH_SPEED_CAL_START:
           if (usRegValue == 1) {
             if (g_calibration_status != CALIB_RUNNING) {
-              SetStateQuantity(0);
               start_speed_calibration(CALIB_TYPE_HIGH);
               g_cal_global_status = 1;
               xil_printf("[Modbus] 高速标定启动\r\n");
@@ -768,7 +765,6 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
         case MB_REG_MEDIUM_SPEED_CAL_START:
           if (usRegValue == 1) {
             if (g_calibration_status != CALIB_RUNNING) {
-              SetStateQuantity(0);
               start_speed_calibration(CALIB_TYPE_MEDIUM);
               g_cal_global_status = 1;
               xil_printf("[Modbus] 中速标定启动\r\n");
@@ -781,7 +777,6 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
         case MB_REG_CREEP_SPEED_CAL_START:
           if (usRegValue == 1) {
             if (g_calibration_status != CALIB_RUNNING) {
-              SetStateQuantity(0);
               start_speed_calibration(CALIB_TYPE_CREEP);
               g_cal_global_status = 1;
               xil_printf("[Modbus] 蠕行速度标定启动\r\n");
@@ -795,7 +790,6 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
         case MB_REG_INCHING_SPEED_CAL_START:
           if (usRegValue == 1) {
             if (g_calibration_status != CALIB_RUNNING) {
-              SetStateQuantity(0);
               start_speed_calibration(CALIB_TYPE_INCHING);
               g_cal_global_status = 1;
               xil_printf("[Modbus] 寸行速度标定启动\r\n");
@@ -1282,11 +1276,12 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
     /* read current register values from the protocol stack. */
     case MB_REG_READ:
       while (usNRegs > 0) {
-        //            	usSRegHoldEEPROMBuf = {RearDraft, FrontDraft,
-        //            DeadZoneLength, DValue};
-
-        *pucRegBuffer++ = (UCHAR)(pusRegHoldingEEPROMBuf[iRegIndex] >> 8);
-        *pucRegBuffer++ = (UCHAR)(pusRegHoldingEEPROMBuf[iRegIndex] & 0xFF);
+        /* The switches report the live state, including temporary calibration inhibits. */
+        u16 value = pusRegHoldingEEPROMBuf[iRegIndex];
+        if (iRegIndex == 0U) value = StateQuantity;
+        if (iRegIndex == 52U) value = TotalMonitorSwitch;
+        *pucRegBuffer++ = (UCHAR)(value >> 8);
+        *pucRegBuffer++ = (UCHAR)(value & 0xFF);
         g_usLastEEPROMIndex = iRegIndex; // 同步更新最后下标
         iRegIndex++;
         usNRegs--;
@@ -1298,6 +1293,10 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
       while (usNRegs > 0) {
         u16 value = (u16)*pucRegBuffer++ << 8;
         value |= *pucRegBuffer++;
+        if (iRegIndex == 0U && (value & 1U) && g_calibration_status == CALIB_RUNNING)
+          return MB_ETIMEDOUT;
+        if (iRegIndex == 52U && value != 0U && g_weight_cal_status == WEIGHT_CAL_RUNNING)
+          return MB_ETIMEDOUT;
         u16 writeAddress = 0x1000 + iRegIndex * 2;
         u8 buffer[] = {(u8)(writeAddress >> 8), (u8)writeAddress, (u8)value, (u8)(value >> 8)};
         if (EepromWriteData(buffer, sizeof(buffer)) != XST_SUCCESS) return MB_EIO;

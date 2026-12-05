@@ -14,6 +14,9 @@ typedef struct {
     uint32_t stop_request;
     int32_t d_alarm_value;
     int32_t realtime_d_value;
+    uint32_t realtime_draft_ratio;
+    uint32_t tg_measured_um;
+    float ecat_compensated_thickness_um;
     uint32_t status_sequence;
 } Cpu0RealtimeSnapshot;
 

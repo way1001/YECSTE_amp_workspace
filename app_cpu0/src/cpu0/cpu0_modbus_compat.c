@@ -71,6 +71,7 @@ static uint32_t g_cal_target_mm;
 #define CPU0_ALARM_CV 0x0010U
 #define CPU0_ALARM_TP2 0x0020U
 #define CPU0_ALARM_ENC 0x0040U
+#define CPU0_QUALITY_ALARM_MASK (CPU0_ALARM_TG | CPU0_ALARM_AS | CPU0_ALARM_CV | CPU0_ALARM_TP2)
 #define CPU0_MIN_DEFECT_LENGTH_MILLI 20000U
 
 static int32_t g_rt_prev_valid;
@@ -82,8 +83,32 @@ static uint32_t g_rt_defect_total;
 static uint32_t g_rt_defect_history[6];
 static uint32_t g_rt_elapsed_ms;
 static uint32_t g_rt_stop_distance_milli;
-static uint32_t g_rt_stop_timer_frames;
-static uint32_t g_rt_previous_alarm_bits;
+static TickType_t g_rt_stop_started;
+static uint32_t g_rt_quality_alarm_latch;
+static uint8_t g_rt_stop_active;
+static uint8_t g_rt_previous_alarm;
+static uint8_t g_rt_was_stopped = 1U;
+static uint8_t g_rt_cv_display_pending;
+static uint8_t g_rt_as_display_pending;
+
+static uint32_t cpu0_update_stop_alarm(uint32_t alarm_bits, uint32_t frame_distance_milli,
+                                      int run_enabled, TickType_t now)
+{
+    int alarm_any = alarm_bits != 0U;
+    if (alarm_any && !g_rt_previous_alarm && run_enabled) {
+        g_rt_stop_active = 1U;
+        g_rt_stop_started = now;
+        g_rt_stop_distance_milli = 0U;
+    }
+    g_rt_previous_alarm = (uint8_t)alarm_any;
+    if (g_rt_stop_active && now - g_rt_stop_started >= pdMS_TO_TICKS(1000U))
+        g_rt_stop_active = 0U;
+    if (g_rt_stop_active) {
+        alarm_bits |= CPU0_ALARM_STOP;
+        g_rt_stop_distance_milli += frame_distance_milli;
+    }
+    return alarm_bits;
+}
 
 static int32_t cpu0_abs_i32(int32_t value)
 {
@@ -109,6 +134,11 @@ static uint32_t cpu0_process_rt_quality(const Cpu0Ch1RealtimeSnapshot *snapshot,
     const int monitoring_speed = quality->line_speed_milli > (uint32_t)TGMinSpeed * 1000U;
     const int monitoring_enabled = monitoring_speed && TotalMonitorSwitch &&
         (StateQuantity & 1U) != 0U;
+    if (!(StateQuantity & 1U)) {
+        g_rt_quality_alarm_latch &= ~(CPU0_ALARM_AS | CPU0_ALARM_CV);
+        alarm_bits &= ~CPU0_ALARM_D;
+        g_rt_stop_active = 0U;
+    }
 
     for (i = 0U; i < 6U; ++i)
         quality->defect_history[i] = g_rt_defect_history[i];
@@ -130,19 +160,23 @@ static uint32_t cpu0_process_rt_quality(const Cpu0Ch1RealtimeSnapshot *snapshot,
         g_rt_defect_length_milli = 0U;
         g_rt_defect_sum = 0;
         g_rt_defect_count = 0U;
-        g_rt_stop_timer_frames = 0U;
-        g_rt_stop_distance_milli = 0U;
-        g_rt_previous_alarm_bits = 0U;
+        g_rt_was_stopped = 1U;
+        g_rt_stop_active = 0U;
+        g_rt_quality_alarm_latch = 0U;
+        g_rt_previous_alarm = 0U;
         quality->window_1m_ready = 0U;
         quality->window_5m_ready = 0U;
         quality->window_10m_ready = 0U;
-        quality->cv_1m_raw = 0;
-        quality->cv_5m_raw = 0;
-        quality->cv_10m_raw = 0;
-        quality->a_1m = 0;
-        quality->a_5m = 0;
-        quality->a_10m = 0;
+        quality->window_1m_count = 0U;
+        quality->window_5m_count = 0U;
+        quality->window_10m_count = 0U;
         alarm_bits = 0U;
+    } else if (g_rt_was_stopped) {
+        g_rt_was_stopped = 0U;
+        g_rt_stop_distance_milli = 0U;
+        g_rt_cv_display_pending = 1U;
+        g_rt_as_display_pending = 1U;
+        quality->tp2_alarm_value = 0;
     }
 
     for (i = 0U; i < snapshot->sample_count && i < CPU0_RT_SAMPLES; ++i) {
@@ -212,42 +246,46 @@ static uint32_t cpu0_process_rt_quality(const Cpu0Ch1RealtimeSnapshot *snapshot,
         for (history_index = 0U; history_index < 6U; ++history_index)
             quality->defect_history[history_index] = g_rt_defect_history[history_index];
         if (monitoring_speed && TGMonitorSwitch &&
-            (control->output_thickness_um < TGMinDistance ||
-             control->output_thickness_um > TGMaxDistance)) {
+            (control->ecat_compensated_thickness_um < TGMinDistance ||
+             control->ecat_compensated_thickness_um > TGMaxDistance)) {
             alarm_bits |= CPU0_ALARM_TG;
         }
-        if (monitoring_enabled) {
-            /* 与单核一致，停车长度用于选择统计窗口，单位为 m。 */
-            const int cv_ready = CVStopLength >= 100U ? g_full_stats_valid :
-                (CVStopLength >= 10U ? quality->window_10m_ready : quality->window_1m_ready);
-            const int as_ready = ASStopLength >= 100U ? g_full_stats_valid :
-                (ASStopLength >= 10U ? quality->window_10m_ready : quality->window_1m_ready);
+    }
+    if (control->primary_speed_milli != 0U) {
+        /* Keep the previous display until each selected window has new data. */
+        const int cv_ready = CVStopLength >= 100U ? g_full_stats_valid :
+            (CVStopLength >= 10U ? quality->window_10m_ready : quality->window_1m_ready);
+        const int as_ready = ASStopLength >= 100U ? g_full_stats_valid :
+            (ASStopLength >= 10U ? quality->window_10m_ready : quality->window_1m_ready);
+        if (cv_ready) {
             const int32_t cv = CVStopLength >= 100U ? quality->cv_full :
                 (CVStopLength >= 10U ? quality->cv_10m_raw : quality->cv_1m_raw);
-            const int32_t as = ASStopLength >= 100U ? quality->a_full :
-                (ASStopLength >= 10U ? quality->a_10m : quality->a_1m);
-            if (CVMonitorSwitch && cv_ready && cv > (int32_t)CVStopLimit) {
+            if (g_rt_cv_display_pending) {
+                quality->cv_alarm_value = cv;
+                g_rt_cv_display_pending = 0U;
+            }
+            if (monitoring_enabled && CVMonitorSwitch && cv > (int32_t)CVStopLimit) {
                 alarm_bits |= CPU0_ALARM_CV;
                 quality->cv_alarm_value = cv;
             }
-            if (ASMonitorSwitch && as_ready && cpu0_abs_i32(as) > (int32_t)ASStopLimit) {
+        }
+        if (as_ready) {
+            const int32_t as = ASStopLength >= 100U ? quality->a_full :
+                (ASStopLength >= 10U ? quality->a_10m : quality->a_1m);
+            if (g_rt_as_display_pending) {
+                quality->as_alarm_value = as;
+                g_rt_as_display_pending = 0U;
+            }
+            if (monitoring_enabled && ASMonitorSwitch && cpu0_abs_i32(as) > (int32_t)ASStopLimit) {
                 alarm_bits |= CPU0_ALARM_AS;
                 quality->as_alarm_value = as;
             }
         }
     }
 
-    if (alarm_bits != 0U && g_rt_previous_alarm_bits == 0U &&
-        (StateQuantity & 1U) != 0U) {
-        g_rt_stop_timer_frames = 50U;
-        g_rt_stop_distance_milli = 0U;
-    }
-    if (g_rt_stop_timer_frames != 0U) {
-        alarm_bits |= CPU0_ALARM_STOP;
-        --g_rt_stop_timer_frames;
-        g_rt_stop_distance_milli += frame_distance_milli;
-    }
-    g_rt_previous_alarm_bits = alarm_bits & ~CPU0_ALARM_STOP;
+    g_rt_quality_alarm_latch |= alarm_bits & CPU0_QUALITY_ALARM_MASK;
+    alarm_bits = cpu0_update_stop_alarm(alarm_bits | g_rt_quality_alarm_latch,
+        frame_distance_milli, (StateQuantity & 1U) != 0U, xTaskGetTickCount());
     quality->alarm_bits = alarm_bits;
     return alarm_bits;
 }
@@ -267,7 +305,7 @@ int cpu0_save_calibration_value(uint16_t address, uint16_t *target, int32_t resu
     return 1;
 }
 
-static int cpu0_save_speed_calibration(void)
+static int cpu0_save_speed_calibration(uint32_t request)
 {
     static const struct {
         uint16_t speed_address;
@@ -293,8 +331,16 @@ static int cpu0_save_speed_calibration(void)
         !cpu0_save_calibration_value(address + 0x0AU, stages[stage].voltage, g_calibration_voltage))
         return 0;
 
-    return stage != CALIB_TYPE_RATED ||
-        cpu0_save_calibration_value(0x103AU, &RatedSpeedCalibration, g_calibration_result);
+    if (stage == CALIB_TYPE_RATED &&
+        (!cpu0_save_calibration_value(0x103AU, &RatedSpeedCalibration, g_calibration_result) ||
+         !cpu0_save_calibration_value(0x1048U, &WeightAdjustmentCoefficient, 1000) ||
+         !cpu0_save_calibration_value(0x103CU, &StartCompCoeff, 1000) ||
+         !cpu0_save_calibration_value(0x103EU, &StopCompCoeff, 1000) ||
+         !cpu0_save_calibration_value(0x1080U, &FirstStageStartCompCoeff, 1000)))
+        return 0;
+
+    if (request != g_speed_cal_request || g_calibration_status != CALIB_RUNNING) return 0;
+    return cpu0_save_calibration_value(0x1000U, &StateQuantity, StateQuantity | 1U);
 }
 
 static int32_t cpu0_cv_display(int32_t raw, float *ema)
@@ -619,6 +665,10 @@ static void auto_dz_service(int runtime_valid, uint32_t frame, uint32_t distance
     if (thickness > 0) auto_dz_measure(distance_um, thickness);
 }
 
+static uint32_t g_speed_cal_pending_options;
+static uint32_t g_speed_cal_start_guard;
+static TickType_t g_speed_cal_wait_started;
+
 void cpu0_modbus_compat_update(void)
 {
     cpu0_ch1_rt_dma_service();
@@ -629,8 +679,24 @@ void cpu0_modbus_compat_update(void)
         amp_barrier();
         Cpu1ControlStatus result = *status;
         amp_barrier();
-        if (cpu1_snapshot_guard_valid(before, *guard) &&
-            result.version == CPU1_SNAPSHOT_VERSION &&
+        int status_valid = cpu1_snapshot_guard_valid(before, *guard) &&
+            result.version == CPU1_SNAPSHOT_VERSION;
+        if (g_speed_cal_pending_options != 0U) {
+            taskENTER_CRITICAL();
+            if (g_speed_cal_pending_options != 0U) {
+                if (status_valid && before != g_speed_cal_start_guard &&
+                    result.ecat_cycles != 0U && !(result.applied_state_quantity & 1U) &&
+                    !(StateQuantity & 1U)) {
+                    g_speed_cal_options = g_speed_cal_pending_options;
+                    g_speed_cal_pending_options = 0U;
+                    ++g_speed_cal_request;
+                } else if (xTaskGetTickCount() - g_speed_cal_wait_started >= pdMS_TO_TICKS(1000U)) {
+                    g_speed_cal_pending_options = 0U;
+                    g_calibration_status = CALIB_FAIL_TIMEOUT;
+                }
+            }
+            taskEXIT_CRITICAL();
+        } else if (status_valid &&
             result.speed_cal_request == g_speed_cal_request &&
             result.speed_cal_status != CALIB_IDLE) {
             g_speed_cal_current_len = result.speed_cal_length_mm;
@@ -640,7 +706,7 @@ void cpu0_modbus_compat_update(void)
                 g_calibration_result = result.speed_cal_result;
                 g_calibration_speed = result.speed_cal_speed;
                 g_calibration_voltage = result.speed_cal_voltage;
-                if (!cpu0_save_speed_calibration())
+                if (!cpu0_save_speed_calibration(result.speed_cal_request))
                     next_status = CALIB_FAIL_SAVE;
                 xil_printf("[SpeedCal] request=%u type=%u result=%d status=%u\r\n",
                            (unsigned)result.speed_cal_request, (unsigned)g_calibration_type,
@@ -666,13 +732,21 @@ void cpu0_modbus_compat_update(void)
     if (runtime_valid) {
         RealTimeTG = runtime.thickness_raw > 65535U
             ? 0U : (USHORT)runtime.thickness_raw;
-        RealTimeTGDistance = runtime.output_thickness_um > 65535U
-            ? 65535U : (USHORT)runtime.output_thickness_um;
+        RealTimeTGDistance = (USHORT)runtime.tg_measured_um;
     }
     if (!runtime_valid || now - g_last_quality_frame_tick >= pdMS_TO_TICKS(100U))
         g_cpu0_quality_alarm_bits = 0U;
-    RealTimeAlarmStatus = (USHORT)((runtime_valid ?
-        runtime.alarm_bits & (CPU0_ALARM_D | CPU0_ALARM_ENC) : 0U) | g_cpu0_quality_alarm_bits);
+    if (!(StateQuantity & 1U))
+        g_cpu0_quality_alarm_bits &= ~(CPU0_ALARM_AS | CPU0_ALARM_CV | CPU0_ALARM_STOP);
+    if (g_rt_stop_active && now - g_rt_stop_started >= pdMS_TO_TICKS(1000U)) {
+        g_rt_stop_active = 0U;
+        g_cpu0_quality_alarm_bits &= ~CPU0_ALARM_STOP;
+    }
+    uint32_t cpu1_alarm_mask = CPU0_ALARM_ENC;
+    if (StateQuantity & 1U) cpu1_alarm_mask |= CPU0_ALARM_D;
+    RealTimeAlarmStatus = (USHORT)((runtime_valid && runtime.primary_speed_milli != 0U ?
+        runtime.alarm_bits & cpu1_alarm_mask : 0U) | g_cpu0_quality_alarm_bits);
+    RealTimeDraftRatio = runtime_valid ? (USHORT)runtime.realtime_draft_ratio : 0U;
     RealTimeDValue = runtime_valid ? (USHORT)(int16_t)runtime.realtime_d_value : 0U;
     g_adc_ch0_avg = runtime_valid ? (int32_t)runtime.thickness_raw : 0;
     if (g_weight_cal_status == WEIGHT_CAL_RUNNING &&
@@ -723,7 +797,14 @@ void cpu0_modbus_compat_update(void)
                         if (cpu0_save_calibration_value(0x104AU, &FrontCalibration,
                                                         g_weight_cal_result)) {
                             update_defect_threshold();
-                            g_weight_cal_status = WEIGHT_CAL_SUCCESS;
+                            if (g_weight_cal_status == WEIGHT_CAL_RUNNING) {
+                                if (cpu0_save_calibration_value(0x1068U, &TotalMonitorSwitch, 1)) {
+                                    g_weight_cal_status = WEIGHT_CAL_SUCCESS;
+                                } else {
+                                    xil_printf("[WeightCal] Failed to enable total monitoring in EEPROM\r\n");
+                                    g_weight_cal_status = WEIGHT_CAL_FAIL_SAVE;
+                                }
+                            }
                         } else {
                             xil_printf("[WeightCal] Failed to save nominal voltage: %d\r\n",
                                        (int)g_weight_cal_result);
@@ -829,12 +910,13 @@ void cpu0_modbus_compat_update(void)
                         }
                         g_last_quality_frame_tick = xTaskGetTickCount();
                         g_cpu0_quality_alarm_bits = local_alarm_bits &
-                            (CPU0_ALARM_STOP | CPU0_ALARM_TG | CPU0_ALARM_AS | CPU0_ALARM_CV | CPU0_ALARM_TP2);
+                            (CPU0_ALARM_STOP | CPU0_QUALITY_ALARM_MASK);
                         RealTimeAlarmStatus = (USHORT)local_alarm_bits;
                     }
                     int valid_thickness = quality.thickness_raw >= 0 && quality.thickness_raw <= 10000;
-                    if (control.primary_speed_milli != 0U && (StateQuantity & 1U) != 0U &&
-                        valid_thickness) {
+                    int statistics_enabled = control.primary_speed_milli != 0U &&
+                        quality.line_speed_milli >= (uint32_t)RatedSpeed * 900U && valid_thickness;
+                    if (statistics_enabled) {
                         cpu0_segment_add(&g_segment_1m, &g_segment_window_1m,
                                          quality.frame_distance_milli,
                                          quality.thickness_raw,
@@ -863,8 +945,7 @@ void cpu0_modbus_compat_update(void)
                         if (quality.window_10m_ready)
                             quality.window_10m_count = g_segment_window_10m.capacity;
                     }
-                    if (control.primary_speed_milli != 0U && (StateQuantity & 1U) != 0U &&
-                        valid_thickness) {
+                    if (statistics_enabled) {
                         g_full_distance_milli += quality.frame_distance_milli;
                         g_full_raw_sum += quality.thickness_raw;
                         g_full_raw_sum_sq += (int64_t)quality.thickness_raw * quality.thickness_raw;
@@ -914,11 +995,11 @@ volatile uint16_t g_cv_history[HISTORY_SIZE], g_cv_history_1m[HISTORY_SIZE], g_c
 volatile int16_t g_a_history[HISTORY_SIZE], g_a_history_5m[HISTORY_SIZE];
 volatile uint8_t g_history_idx, g_history_idx_1m, g_history_idx_5m, g_history_idx_10m, g_history_idx_a5m;
 
-int SetStateQuantity(u16 state) { StateQuantity = state; return 0; }
 void update_defect_threshold(void) {}
 volatile uint32_t g_speed_cal_request, g_speed_cal_options;
 void reset_speed_calibration(void) {
     taskENTER_CRITICAL();
+    g_speed_cal_pending_options = 0U;
     g_speed_cal_options = 0U;
     ++g_speed_cal_request;
     g_calibration_status = CALIB_IDLE;
@@ -929,10 +1010,12 @@ void reset_speed_calibration(void) {
 void start_speed_calibration(CalibrationType_t type) {
     taskENTER_CRITICAL();
     if (g_calibration_status != CALIB_RUNNING) {
+        StateQuantity &= (u16)~1U;
         g_calibration_type = type;
-        g_speed_cal_options = ((uint32_t)type << 16) |
+        g_speed_cal_pending_options = ((uint32_t)type << 16) |
             (CalibrationLength != 0U ? CalibrationLength : 10U);
-        ++g_speed_cal_request;
+        g_speed_cal_start_guard = *cpu1_status_guard();
+        g_speed_cal_wait_started = xTaskGetTickCount();
         g_calibration_result = 0;
         g_speed_cal_progress = 0;
         g_speed_cal_current_len = 0;
@@ -957,6 +1040,7 @@ void start_weight_calibration(u16 sample_length) {
     g_cal_target_mm = (uint32_t)sample_length * 1000U;
     g_weight_cal_progress = 0;
     g_weight_cal_result = 0;
+    if (sample_length != 0U) TotalMonitorSwitch = 0U;
     g_weight_cal_status = sample_length != 0U ? WEIGHT_CAL_RUNNING : WEIGHT_CAL_FAIL_ZERO;
     taskEXIT_CRITICAL();
 }

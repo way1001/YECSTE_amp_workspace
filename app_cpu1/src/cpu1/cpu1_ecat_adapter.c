@@ -25,6 +25,9 @@ extern Cpu1AlarmState g_alarm_status;
 extern volatile float g_outputThickness;
 extern uint32_t g_cpu1_quality_alarm_bits;
 extern int16_t g_cpu1_realtime_d_value;
+extern uint16_t StateQuantity;
+extern uint16_t g_cpu1_realtime_draft_ratio, g_cpu1_tg_measured_um;
+extern volatile float s_ecatOutputThickness;
 extern volatile int32_t g_d_alarm_value;
 
 volatile uint16_t g_cpu1_al_status_code;
@@ -80,6 +83,10 @@ void cpu1_ecat_task(void *argument)
     status->fifo_deadzone_passed = 0U;
     status->d_alarm_value = 0;
     status->realtime_d_value = 0;
+    status->realtime_draft_ratio = 0U;
+    status->tg_measured_um = 0U;
+    status->ecat_compensated_thickness_um = 0.0f;
+    status->applied_state_quantity = 0U;
     status->ecat_cycles = 0U;
     status->ecat_max_us = 0U;
     *cpu1_status_guard() = 0U;
@@ -139,6 +146,10 @@ void cpu1_ecat_task(void *argument)
         status->pdo_valid = inputs.valid ? 1U : 0U;
         status->d_alarm_value = g_d_alarm_value;
         status->realtime_d_value = g_cpu1_realtime_d_value;
+        status->realtime_draft_ratio = g_cpu1_realtime_draft_ratio;
+        status->tg_measured_um = g_cpu1_tg_measured_um;
+        status->ecat_compensated_thickness_um = s_ecatOutputThickness;
+        status->applied_state_quantity = StateQuantity;
         status->speed_cal_request = g_cpu1_speed_cal_request;
         status->speed_cal_status = g_cpu1_calibration_status == CPU1_CALIB_FAIL_TIMEOUT ? 4U :
             g_cpu1_calibration_status >= CPU1_CALIB_FAIL_SPEED ? 3U : g_cpu1_calibration_status;

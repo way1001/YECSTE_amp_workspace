@@ -31,6 +31,9 @@ int cpu0_realtime_snapshot_read(Cpu0RealtimeSnapshot *out)
     out->stop_request = status->alarm_bits & 1U ? 1U : 0U;
     out->d_alarm_value = status->d_alarm_value;
     out->realtime_d_value = status->realtime_d_value;
+    out->realtime_draft_ratio = status->realtime_draft_ratio;
+    out->tg_measured_um = status->tg_measured_um;
+    out->ecat_compensated_thickness_um = status->ecat_compensated_thickness_um;
     amp_barrier();
     sequence_after = status->sequence;
     guard_after = *guard;

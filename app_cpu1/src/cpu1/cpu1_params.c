@@ -11,6 +11,7 @@ extern u16 RearDraft, TotalDraftMultiple, DeadZoneLength, MagnificationRatio,
 extern u16 ConvexRollerCalibrationZero, ConvexRollerCalibrationCeiling, ConvexRollerCalibrationFloor;
 extern u16 TGCalibrationZero, TGCalibrationCeiling, TGCalibrationFloor, WeightAdjustmentCoefficient;
 extern u16 RatedSpeedCalibration, CreepSpeedCalibration, InchingSpeedCalibration, RatedSpeed, CreepSpeed, InchingSpeed;
+extern float upper_slope, upper_intercept, lower_slope, lower_intercept;
 
 u16 BackRollerRatedSpeed = 120U;
 u16 BackRollerCreepSpeed = 24U;
@@ -62,12 +63,32 @@ void cpu1_params_sync(void)
     StateQuantity = (u16)command.state_quantity;
     if (command.rollers_tratio) TRollersTratio = (u16)command.rollers_tratio;
     if (command.rollers_diameter) TRollersDiameter = (u16)command.rollers_diameter;
+    int tg_curve_changed =
+        ConvexRollerCalibrationZero != command.convex_calibration_zero ||
+        ConvexRollerCalibrationCeiling != command.convex_calibration_ceiling ||
+        ConvexRollerCalibrationFloor != command.convex_calibration_floor ||
+        TGCalibrationZero != command.tg_calibration_zero ||
+        TGCalibrationCeiling != command.tg_calibration_ceiling ||
+        TGCalibrationFloor != command.tg_calibration_floor;
     ConvexRollerCalibrationZero = (u16)command.convex_calibration_zero;
     ConvexRollerCalibrationCeiling = (u16)command.convex_calibration_ceiling;
     ConvexRollerCalibrationFloor = (u16)command.convex_calibration_floor;
     TGCalibrationZero = (u16)command.tg_calibration_zero;
     TGCalibrationCeiling = (u16)command.tg_calibration_ceiling;
     TGCalibrationFloor = (u16)command.tg_calibration_floor;
+    if (tg_curve_changed) {
+        /* Match the single-core piecewise fit, including coincident voltage points. */
+        int upper_delta = (int)TGCalibrationCeiling - (int)TGCalibrationZero;
+        int lower_delta = (int)TGCalibrationFloor - (int)TGCalibrationZero;
+        upper_slope = upper_delta == 0 ? 1.0f :
+            (float)((int)ConvexRollerCalibrationCeiling - (int)ConvexRollerCalibrationZero) /
+            (float)upper_delta;
+        lower_slope = lower_delta == 0 ? 1.0f :
+            (float)((int)ConvexRollerCalibrationFloor - (int)ConvexRollerCalibrationZero) /
+            (float)lower_delta;
+        upper_intercept = (float)ConvexRollerCalibrationZero - upper_slope * TGCalibrationZero;
+        lower_intercept = (float)ConvexRollerCalibrationZero - lower_slope * TGCalibrationZero;
+    }
     WeightAdjustmentCoefficient = (u16)command.weight_adjustment_coefficient;
     RatedSpeedCalibration = (u16)command.rated_speed_calibration;
     CreepSpeedCalibration = (u16)command.creep_speed_calibration;

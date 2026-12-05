@@ -67,10 +67,10 @@ extern Cpu1AlarmState g_alarm_status;
 /* CPU1 build: Modbus is supplied through the snapshot adapter. */
 /* CPU1-only replacement for Modbus realtime register macros. */
 static volatile unsigned short cpu1_realtime_regs[16];
-#define RealTimeDraftRatio  cpu1_realtime_regs[0]
+#define RealTimeDraftRatio  g_cpu1_realtime_draft_ratio
 #define RealTimeTG          cpu1_realtime_regs[1]
 #define RealTimeDValue      g_cpu1_realtime_d_value
-#define RealTimeTGDistance  cpu1_realtime_regs[4]
+#define RealTimeTGDistance  g_cpu1_tg_measured_um
 #define RealTimeAlarmStatus cpu1_realtime_regs[5]
 
 #define COMP_X_LIMIT 0.76f
@@ -104,6 +104,8 @@ extern float g_front_tension_ratio;
 
 extern uint32_t g_cpu1_quality_alarm_bits;
 int16_t g_cpu1_realtime_d_value;
+uint16_t g_cpu1_realtime_draft_ratio;
+uint16_t g_cpu1_tg_measured_um;
 extern volatile int32_t g_d_alarm_value;
 
 volatile float s_ecatOutputThickness = 0;
@@ -573,7 +575,30 @@ static void UpdateEcatProcessData(UINT16 measuredThicknessUm) {
   //   if (!dc_ok) {
   //     SecondaryRoller0x6001.VelocityControl = 0.0f;
   //   } else
-  if (StateQuantity & 1) {
+  const bool levelling_enabled = (StateQuantity & 1U) != 0U;
+  float speed_rpm = primaryVelocity * g_front_tension_ratio;
+  float speed_mm_s = speed_rpm * PROLLER_CIRCUMFERENCE / 60.0f;
+  float speed_m_min = speed_mm_s * 0.06f;
+  float speed_comp = calc_speed_comp_coeff(speed_m_min);
+  const float targetThickness = (float)RatedSpeedCalibration *
+      WeightAdjustmentCoefficient * 0.001f / (speed_comp > 0.0f ? speed_comp : 1.0f);
+
+  if (!levelling_enabled || speed_mm_s <= 0.1f)
+    g_alarm_status.d_alarm = 0;
+  if (speed_mm_s > 0.1f && targetThickness > 0.0f) {
+    float percent = ((float)measuredThicknessUm - targetThickness) / targetThickness * 100.0f;
+    RealTimeDValue = (int16_t)fminf(32767.0f, fmaxf(-32768.0f, percent * 100.0f));
+    if (levelling_enabled && g_outputThickness != 0.0f &&
+        speed_m_min >= TGMinSpeed && fabsf(percent) > (float)DValue) {
+      g_d_alarm_value = RealTimeDValue;
+      g_alarm_status.d_alarm = 1;
+    }
+  } else {
+    RealTimeDValue = 0;
+    if (speed_mm_s <= 0.1f) g_d_alarm_value = 0;
+  }
+
+  if (levelling_enabled) {
 
     float multiplier = 1.0f;
 
@@ -606,15 +631,7 @@ static void UpdateEcatProcessData(UINT16 measuredThicknessUm) {
 
       // float delta_mm = (float)diff_pulse * MM_PER_PULSE;
 
-      float speed_rpm = primaryVelocity * g_front_tension_ratio;
-      float speed_mm_s = speed_rpm * PROLLER_CIRCUMFERENCE / 60.0f;
-      float speed_m_min = speed_mm_s * 0.06f;
       float rated_speed_mm_s = RatedSpeed * 1000.0f / 60.0f;
-
-      float speed_comp = calc_speed_comp_coeff(speed_m_min);
-      const float targetThickness = (float)RatedSpeedCalibration *
-                                    WeightAdjustmentCoefficient * 0.001f /
-                                    speed_comp;
 
       uint8_t stop_signal = DigitalOut0x7000.LED1;
 
@@ -635,23 +652,8 @@ static void UpdateEcatProcessData(UINT16 measuredThicknessUm) {
       if (speed_mm_s <= 0.1f) {
         startup_active = 0;
         stopping_active = 0;
-        g_d_alarm_value = 0;
-        g_alarm_status.d_alarm = 0;
-        RealTimeDValue = 0;
       }
       last_speed_mm_s = speed_mm_s;
-
-      /* D 值报警 */
-      if (speed_m_min >= TGMinSpeed && targetThickness > 0.0f) {
-        float diff = (float)measuredThicknessUm - targetThickness;
-        float percent = (diff / targetThickness) * 100.0f;
-        RealTimeDValue = (int16_t)(percent * 100);
-
-        if (fabsf(percent) > (float)DValue) {
-          g_d_alarm_value = RealTimeDValue;
-          g_alarm_status.d_alarm = 1;
-        }
-      }
 
       static bool initialized = false;
       if (!initialized) {

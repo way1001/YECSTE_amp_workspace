@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include "amp_shared.h"
 
-#define CPU1_SNAPSHOT_VERSION 7U
+#define CPU1_SNAPSHOT_VERSION 9U
 #define CPU1_AUTO_DZ_MAX_MM 2000U
 #define CPU1_SNAPSHOT_MAGIC 0x43503153U
 #define CPU1_COMMAND_BASE (AMP_SHARED_BASE + 0x80U)
@@ -86,12 +86,16 @@ typedef struct {
     uint32_t active_deadzone_mm;
     uint32_t fifo_deadzone_passed;
     int32_t realtime_d_value;
+    uint32_t realtime_draft_ratio;
+    uint32_t tg_measured_um;
+    float ecat_compensated_thickness_um;
+    uint32_t applied_state_quantity;
 } Cpu1ControlStatus;
 
 _Static_assert(sizeof(Cpu1ControlCommand) == 172, "command ABI");
 _Static_assert(CPU1_COMMAND_BASE + sizeof(Cpu1ControlCommand) <= CPU1_COMMAND_GUARD_BASE,
                "command fits before guard");
-_Static_assert(sizeof(Cpu1ControlStatus) == 108, "status ABI");
+_Static_assert(sizeof(Cpu1ControlStatus) == 124, "status ABI");
 
 typedef struct {
     volatile uint32_t command_guard;
@@ -100,7 +104,7 @@ typedef struct {
     Cpu1ControlStatus status;
 } Cpu1EcatSnapshot;
 
-_Static_assert(sizeof(Cpu1EcatSnapshot) == 288, "snapshot ABI");
+_Static_assert(sizeof(Cpu1EcatSnapshot) == 304, "snapshot ABI");
 
 static inline void cpu1_snapshot_write_begin(volatile uint32_t *guard, uint32_t sequence)
 {
