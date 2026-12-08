@@ -2042,7 +2042,19 @@ static const char *cgi_weightcal_start(int idx, int n, char *pc[], char *pv[]) {
   g_weight_cal_task.progress = 0;
   g_weight_cal_task.current_run_length = 0;
   start_weight_calibration(g_weight_cal_task.sample_length);
+  WeightCalStatus_t start_status = get_weight_calibration_status();
   xSemaphoreGive(xWeightCalMutex);
+
+  if (start_status == WEIGHT_CAL_FAIL_ZERO) {
+    g_weight_cal_task.status = WEIGHT_CAL_STATUS_FAILED;
+    snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
+             "{\"status\":\"error\",\"message\":\"%s\"}",
+             g_weight_cal_task.sample_length == 0U ? "采样长度为零，无法开始重量标定" :
+                                                    "主罗拉速度为零，无法开始重量标定");
+    g_web_resp_type = 6;
+    web_response_ready_set();
+    return "/web_resp.txt";
+  }
 
   // 4. 立即返回成功响应（非阻塞）
   snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),

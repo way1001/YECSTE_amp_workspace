@@ -804,7 +804,8 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
             if (g_weight_cal_status != WEIGHT_CAL_RUNNING) {
               // 启动重量校准，采样长度从 weight_config.sample_length 获取
               start_weight_calibration(SampleLength);
-              xil_printf("[Modbus] 重量校准启动\n");
+              if (g_weight_cal_status == WEIGHT_CAL_RUNNING)
+                xil_printf("[Modbus] 重量校准启动\n");
             }
           } else if (usRegValue == 0) {
             reset_weight_calibration();
@@ -1073,7 +1074,11 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
           {
             uint16_t measured = usRegValue;
             uint16_t target = PresetWeight;
-            if (target == 0 || measured == 0)
+            if (measured == 0) {
+              save_single_to_eeprom(0x1088, 68, 1000, &InchingCompCoeff);
+              break;
+            }
+            if (target == 0)
               break;
 
             float fTarget = (float)target / 100.0f;
@@ -1115,7 +1120,11 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
           {
             uint16_t measured = usRegValue;
             uint16_t target = PresetWeight;
-            if (target == 0 || measured == 0)
+            if (measured == 0) {
+              save_single_to_eeprom(0x108A, 69, 1000, &CreepCompCoeff);
+              break;
+            }
+            if (target == 0)
               break;
 
             float fTarget = (float)target / 100.0f;

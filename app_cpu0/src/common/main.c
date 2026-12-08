@@ -4,6 +4,8 @@
 #include "xstatus.h"
 #include "amp_shared.h"
 #if AMP_CPU_ID == 0
+#include "xil_cache.h"
+#include "xil_io.h"
 #include "cpu0_eeprom_params.h"
 #include "eeprom.h"
 #include "cpu0_ch1_rt_dma.h"
@@ -29,6 +31,28 @@ void cpu0_modbus_compat_update(void);
 volatile uint32_t g_local_heartbeat, g_peer_heartbeat, g_amp_error;
 
 #if AMP_CPU_ID == 0
+#define ZYNQ_SLCR_BOOT_MODE_REG 0xF800025CU
+#define ZYNQ_BOOT_MODE_MASK 0x7U
+#define ZYNQ_BOOT_MODE_QSPI 0x1U
+#define ZYNQ_CPU1_BOOT_VECTOR 0xFFFFFFF0U
+/* Must match the entry of the CPU1 ELF packaged in BOOT.BIN. */
+#define AMP_CPU1_ENTRY 0x02000000U
+
+static int cpu0_is_qspi_boot(void)
+{
+    return (Xil_In32(ZYNQ_SLCR_BOOT_MODE_REG) & ZYNQ_BOOT_MODE_MASK) ==
+           ZYNQ_BOOT_MODE_QSPI;
+}
+
+static void cpu0_start_cpu1(void)
+{
+    /* Zynq BootROM parks CPU1 in WFE. Publish its entry through high OCM. */
+    Xil_Out32(ZYNQ_CPU1_BOOT_VECTOR, AMP_CPU1_ENTRY);
+    Xil_DCacheFlushRange(ZYNQ_CPU1_BOOT_VECTOR, sizeof(uint32_t));
+    __asm__ volatile("dsb sy\n\tsev" ::: "memory");
+    xil_printf("[AMP CPU0] QSPI: CPU1 wake sent, entry=0x%08x\r\n", AMP_CPU1_ENTRY);
+}
+
 extern SemaphoreHandle_t xLWIP_Ready_Sem;
 extern void vMBTCPPortHousekeeping(void);
 
@@ -106,6 +130,9 @@ static void heartbeat_task(void *arg)
     web_ip_cfg_init();
     amp_barrier();
     shared->cpu[0].magic = AMP_MAGIC; /* Scheduler/GIC/tick initialized. */
+    if (cpu0_is_qspi_boot()) {
+        cpu0_start_cpu1();
+    }
 #else
     while (shared->cpu[0].magic != AMP_MAGIC) vTaskDelay(pdMS_TO_TICKS(10));
     amp_barrier();
@@ -135,6 +162,15 @@ static void heartbeat_task(void *arg)
 int main(void)
 {
     amp_map_shared();
+#if AMP_CPU_ID == 0
+    if (cpu0_is_qspi_boot()) {
+        /* CPU1 is still parked. Discard heartbeat state left by a prior boot. */
+        volatile AmpShared *shared = amp_shared();
+        shared->cpu[0].magic = 0U;
+        shared->cpu[1].magic = 0U;
+        amp_barrier();
+    }
+#endif
 #if AMP_CPU_ID == 1
     (void)TIMER_Init();
 #endif

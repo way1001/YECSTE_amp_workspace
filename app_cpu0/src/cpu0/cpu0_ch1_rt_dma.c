@@ -1,5 +1,6 @@
 #include "cpu0_ch1_rt_dma.h"
 #include "cpu0_ch1_pipeline.h"
+#include "cpu0_modbus_compat.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "xaxidma.h"
@@ -10,8 +11,6 @@
 #include "sleep.h"
 #include "ad9248_sample.h"
 #include "modbus/user_mb_app.h"
-
-extern u16 RatedSpeed;
 
 #define AD9248_SPECTRUM_BASE XPAR_AD9248_SPECTRUM_0_BASEADDR
 #define AD9248_SPECTRUM_START 0x00U
@@ -252,7 +251,14 @@ static int cpu0_spectrum_abort(void)
 
 void cpu0_ch1_spectrum_service(uint32_t primary_speed_milli)
 {
-    float speed_m_per_min = ((float)primary_speed_milli / 1000.0f) * 40.0f * 3.1415926535f * 0.001f;
+    const uint16_t fixed_gear = FrontTensFixedGear;
+    const uint16_t change_gear = FrontTensChangeGearA;
+    const float front_tension_ratio =
+        fixed_gear > 0U && fixed_gear < UINT16_MAX &&
+        change_gear > 0U && change_gear < UINT16_MAX
+            ? (float)fixed_gear / (float)change_gear : 1.0f;
+    float speed_m_per_min = ((float)primary_speed_milli / 1000.0f) * front_tension_ratio *
+        40.0f * 3.1415926535f * 0.001f;
     float rated_speed = (float)RatedSpeed;
     uint32_t frame_len;
     if (RealTimeSpectrumDone && g_spec_done_age_ms < 2000U) {
