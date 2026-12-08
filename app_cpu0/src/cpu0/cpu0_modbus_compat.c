@@ -1,4 +1,5 @@
 #include <math.h>
+#include "xil_printf.h"
 #include "xil_types.h"
 #include "xstatus.h"
 #include "FreeRTOS.h"
@@ -559,6 +560,16 @@ static int auto_dz_wait_log_due(void)
     return 1;
 }
 
+static uint64_t cpu0_front_sensor_speed_milli(uint64_t line_speed_milli)
+{
+    const uint16_t fixed_gear = FrontTensFixedGear;
+    const uint16_t change_gear = FrontTensChangeGearA;
+    if (fixed_gear > 0U && fixed_gear < UINT16_MAX &&
+        change_gear > 0U && change_gear < UINT16_MAX)
+        return line_speed_milli * fixed_gear / change_gear;
+    return line_speed_milli;
+}
+
 static void auto_dz_service(int runtime_valid, uint32_t frame, uint32_t distance_um,
                             int32_t thickness)
 {
@@ -609,9 +620,10 @@ static void auto_dz_service(int runtime_valid, uint32_t frame, uint32_t distance
         return;
     }
 
-    float speed = (float)status.primary_speed_milli * 0.125663706f;
+    uint64_t speed = cpu0_front_sensor_speed_milli(
+        (uint32_t)((float)status.primary_speed_milli * 0.125663706f));
     int speed_ok = runtime_valid && status.ecat_state == 8U && (StateQuantity & 1U) &&
-        RatedSpeed != 0U && speed >= RatedSpeed * 900.0f && speed <= RatedSpeed * 1100.0f;
+        RatedSpeed != 0U && speed >= RatedSpeed * 900U && speed <= RatedSpeed * 1100U;
     g_auto_deadzone_start = 0U;
     if (g_dz_state == DZ_IDLE) {
         uint32_t base = AutoDeadzoneBase, range = AutoDeadzoneRange, step = AutoDeadzoneStep;
@@ -621,7 +633,7 @@ static void auto_dz_service(int runtime_valid, uint32_t frame, uint32_t distance
         if (!speed_ok || !status.active_deadzone_mm || !DeadZoneLength) {
             xil_printf("[AutoDZ] rejected: AL=0x%x run=%u status=%u speed(x10)=%u rated=%u FIFO=%u configured=%u\r\n",
                        (unsigned)status.ecat_state, (unsigned)(StateQuantity & 1U),
-                       (unsigned)runtime_valid, (unsigned)(speed / 100.0f),
+                       (unsigned)runtime_valid, (unsigned)(speed / 100U),
                        (unsigned)RatedSpeed, (unsigned)status.active_deadzone_mm,
                        (unsigned)DeadZoneLength);
             return;
@@ -654,7 +666,7 @@ static void auto_dz_service(int runtime_valid, uint32_t frame, uint32_t distance
             xil_printf("[AutoDZ] waiting: trial=%u active=%u FIFO passed=%u speed OK=%u speed(x10)=%u\r\n",
                        (unsigned)g_auto_dz_trial_mm, (unsigned)status.active_deadzone_mm,
                        (unsigned)status.fifo_deadzone_passed, (unsigned)speed_ok,
-                       (unsigned)(speed / 100.0f));
+                       (unsigned)(speed / 100U));
         return;
     }
     if (g_dz_state == DZ_WAIT_FIFO) {
@@ -887,7 +899,12 @@ void cpu0_modbus_compat_update(void)
                 if (snapshot.sequence != g_last_quality_sample_sequence) {
                     g_last_quality_sample_sequence = snapshot.sequence;
                     dz_frame = snapshot.sequence;
-                    dz_distance_um = quality.frame_distance_milli;
+                    const uint64_t front_speed_milli =
+                        cpu0_front_sensor_speed_milli(quality.line_speed_milli);
+                    /* m/min x1000 converted to micrometres per 20 ms frame. */
+                    const uint64_t front_distance_um = front_speed_milli / 3U;
+                    dz_distance_um = front_distance_um <= UINT32_MAX
+                        ? (uint32_t)front_distance_um : 0U;
                     dz_thickness = snapshot.average - (int32_t)ZeroVoltage;
                     {
                         uint32_t local_alarm_bits =
@@ -930,15 +947,6 @@ void cpu0_modbus_compat_update(void)
                         RealTimeAlarmStatus = (USHORT)local_alarm_bits;
                     }
                     int valid_thickness = quality.thickness_raw >= 0 && quality.thickness_raw <= 10000;
-                    const uint16_t fixed_gear = FrontTensFixedGear;
-                    const uint16_t change_gear = FrontTensChangeGearA;
-                    /* Use the CH1 material speed at the front sensor for CV/A. */
-                    uint64_t front_speed_milli = quality.line_speed_milli;
-                    if (fixed_gear > 0U && fixed_gear < UINT16_MAX &&
-                        change_gear > 0U && change_gear < UINT16_MAX)
-                        front_speed_milli = front_speed_milli * fixed_gear / change_gear;
-                    /* m/min x1000 converted to micrometres per 20 ms frame. */
-                    uint64_t front_distance_um = front_speed_milli / 3U;
                     int statistics_enabled = front_distance_um != 0U &&
                         front_distance_um <= UINT32_MAX - 100000000U &&
                         front_speed_milli >= (uint32_t)RatedSpeed * 900U && valid_thickness;
