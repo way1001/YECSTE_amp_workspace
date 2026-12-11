@@ -506,6 +506,7 @@ static void prvMBTCPClientCleanup(int clientIndex)
     xClients[clientIndex].rx_offset = 0;
     xClients[clientIndex].rx_used = 0;
 
+    vMBMemPoolFree(xClients[clientIndex].pucMBTCPFrame);
     taskENTER_CRITICAL();
     xClients[clientIndex].pucMBTCPFrame = NULL;
     xClients[clientIndex].bConnected = FALSE;
