@@ -45,7 +45,7 @@ extern const float GearRatio;
 typedef struct {
   int16_t voltage;     // 补偿后电压（用于控制输出）
   int16_t voltage_raw; // 原始未补偿电压（用于标定）
-  float position_mm;
+  double position_mm;
   float speed_mm_s;
   uint32_t sample_index;
   uint8_t raw_count;
@@ -53,10 +53,10 @@ typedef struct {
 
 typedef struct {
   bool passed;
-  float startPos_mm;
-  float endPos_mm;
-  float moved_mm;
-  float remaining_mm;
+  double startPos_mm;
+  double endPos_mm;
+  double moved_mm;
+  double remaining_mm;
   int currentPoints;
   int targetPoints;
 } DeadzoneStatus;
@@ -69,12 +69,14 @@ typedef struct {
   uint32_t totalPositionSamples;
   uint32_t overflowCount;
   uint32_t underflowCount;
-  float avgLag_mm;
-  float maxLag_mm;
-  float minPos_mm;
-  float maxPos_mm;
-  float queueSpan_mm;
+  double avgLag_mm;
+  double maxLag_mm;
+  double minPos_mm;
+  double maxPos_mm;
+  double queueSpan_mm;
 } QueueStats;
+
+#define FIFO_OUTPUT_WINDOW_POINTS 5U
 
 typedef struct {
   PositionDataPoint *buffer;
@@ -82,10 +84,13 @@ typedef struct {
   int head;
   int tail;
   int count;
+  int16_t output_window[FIFO_OUTPUT_WINDOW_POINTS];
+  uint8_t output_window_next;
+  uint8_t output_window_count;
 
-  float lastOutputPos_mm;
+  double lastOutputPos_mm;
 
-  volatile float cumulativePos_mm;
+  volatile double cumulativePos_mm;
   float deadzoneLength_mm;
 
   float currentSpeed_rpm;
@@ -105,7 +110,7 @@ typedef struct {
   } intervalBuffer;
 
   bool deadzonePassed;
-  float deadzoneStartPos_mm;
+  double deadzoneStartPos_mm;
 
   uint32_t totalRawSamples;
   volatile uint32_t totalPositionSamples;
@@ -113,15 +118,15 @@ typedef struct {
   uint32_t overflowCount;
   uint32_t underflowCount;
 
-  float maxLag_mm;
-  float totalLagSum;
+  double maxLag_mm;
+  double totalLagSum;
 
   int targetQueueLength;
 
   volatile uint32_t enc_last_pulse;           // 必须 volatile
   volatile uint64_t total_accumulated_pulses; // 必须 64位 + volatile
 
-  float logical_origin_mm;
+  double logical_origin_mm;
 
   volatile double total_accumulated_mm;
 
@@ -133,17 +138,17 @@ typedef struct {
 PositionFIFO *initPositionFIFO(int capacity, float deadzoneLength_mm,
                                float targetInterval_mm);
 DeadzoneStatus getDeadzoneStatus(volatile PositionFIFO *queue);
-float getCurrentPosition(volatile PositionFIFO *queue);
+double getCurrentPosition(volatile PositionFIFO *queue);
 float getCurrentSpeed(volatile PositionFIFO *queue);
-float getRemainingDeadzone(volatile PositionFIFO *queue);
+double getRemainingDeadzone(volatile PositionFIFO *queue);
 bool isDeadzonePassed(volatile PositionFIFO *queue);
-float getAverageLag(volatile PositionFIFO *queue);
+double getAverageLag(volatile PositionFIFO *queue);
 void resetDeadzone(volatile PositionFIFO *queue);
 void clearQueue(volatile PositionFIFO *queue);
 void printQueueStatus(volatile PositionFIFO *queue);
 void freePositionFIFO(volatile PositionFIFO *queue);
 void syncPositionWithEncoder(volatile PositionFIFO *queue,
-                             float encoderPosition_mm);
+                             double encoderPosition_mm);
 void getQueueStats(volatile PositionFIFO *queue, QueueStats *stats);
 int getTargetQueueLength(volatile PositionFIFO *queue);
 bool isQueueHealthy(volatile PositionFIFO *queue);

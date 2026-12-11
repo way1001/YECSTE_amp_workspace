@@ -39,7 +39,7 @@ extern u16 BackRollerRatedSpeedCal, BackRollerCreepSpeedCal,
 extern AlarmStatus_t g_alarm_status;
 
 typedef struct {
-  float position_mm; // 该采样点对应的位置
+  double position_mm; // 该采样点对应的位置
   int16_t voltage;   // 该采样点的电压
 } SamplePoint_t;
 
@@ -151,14 +151,11 @@ double getEncoderDeltaMm(volatile PositionFIFO *queue, uint32_t curr_pulse) {
   //   static uint32_t last_print_us = 0;
   // static uint32_t print_count = 0;
   uint32_t delta_raw = curr_pulse - queue->enc_last_pulse;
-  int32_t delta;
-  if (delta_raw > 0x7FFFFFFF) {
-    delta = -(int32_t)(0xFFFFFFFF - delta_raw + 1);
-  } else {
+  int32_t delta = 0;
+  if (delta_raw <= 512U)
     delta = (int32_t)delta_raw;
-  }
-  if (delta > 512 || delta < -512)
-    delta = 0;
+  else if (delta_raw >= UINT32_MAX - 511U)
+    delta = -(int32_t)(0U - delta_raw);
   // // 限制单次最大位移（例如 35mm）
   // if (abs(delta) > 512) { // 512 脉冲 ≈ 35mm
   //   delta = 0;
@@ -231,7 +228,7 @@ void printQueueStatus(volatile PositionFIFO *queue) {
     QueueStats stats;
     getQueueStats(queue, &stats);
 
-    int pos_int = (int)(queue->cumulativePos_mm * 10);
+    int pos_int = (int)fmin(queue->cumulativePos_mm * 10.0, 2147483647.0);
     int speed_int = (int)(queue->currentSpeed_mm_s);
     int avgLag_int = (int)(stats.avgLag_mm * 10);
     int maxLag_int = (int)(stats.maxLag_mm * 10);
@@ -251,13 +248,13 @@ void printQueueStatus(volatile PositionFIFO *queue) {
   }
 }
 
-float getCurrentPosition(volatile PositionFIFO *queue) {
+double getCurrentPosition(volatile PositionFIFO *queue) {
   return queue ? queue->cumulativePos_mm : 0;
 }
 float getCurrentSpeed(volatile PositionFIFO *queue) {
   return queue ? queue->currentSpeed_rpm : 0;
 }
-float getRemainingDeadzone(volatile PositionFIFO *queue) {
+double getRemainingDeadzone(volatile PositionFIFO *queue) {
   if (!queue || queue->deadzonePassed)
     return 0;
   float remaining = queue->deadzoneLength_mm -
@@ -267,7 +264,7 @@ float getRemainingDeadzone(volatile PositionFIFO *queue) {
 bool isDeadzonePassed(volatile PositionFIFO *queue) {
   return queue ? queue->deadzonePassed : false;
 }
-float getAverageLag(volatile PositionFIFO *queue) {
+double getAverageLag(volatile PositionFIFO *queue) {
   if (!queue || queue->totalOutputs == 0)
     return 0;
   return queue->totalLagSum / queue->totalOutputs;
@@ -331,6 +328,8 @@ void resetDeadzone(volatile PositionFIFO *queue) {
 
   queue->targetQueueLength =
       float_round(queue->deadzoneLength_mm / queue->targetInterval_mm);
+  if (queue->targetQueueLength > queue->capacity)
+    queue->targetQueueLength = queue->capacity;
 
   clearQueue(queue);
   taskEXIT_CRITICAL();
@@ -342,16 +341,18 @@ void clearQueue(volatile PositionFIFO *queue) {
   queue->head = 0;
   queue->tail = 0;
   queue->count = 0;
+  queue->output_window_next = 0U;
+  queue->output_window_count = 0U;
   queue->intervalBuffer.active = false;
   queue->intervalBuffer.sum = 0;
   queue->intervalBuffer.count = 0;
 }
 
 void syncPositionWithEncoder(volatile PositionFIFO *queue,
-                             float encoderPosition_mm) {
+                             double encoderPosition_mm) {
   if (!queue)
     return;
-  float error = encoderPosition_mm - queue->cumulativePos_mm;
+  double error = encoderPosition_mm - queue->cumulativePos_mm;
   if (fabs(error) > 1.0f) {
     xil_printf("Position sync: error=%.1f mm\n", error);
     queue->cumulativePos_mm = encoderPosition_mm;
@@ -515,13 +516,7 @@ bool process1msAndOutput(volatile PositionFIFO *queue, int16_t current_voltage,
   // queue->total_accumulated_mm += 3385.0 * dt_us / 1000000.0;
   // double frame_end_abs = queue->total_accumulated_mm;
 
-  if (queue->totalPositionSamples == 0) {
-    queue->logical_origin_mm = frame_end_abs;
-    queue->cumulativePos_mm = 0.0f;
-  }
-
-  if (queue->last_frame_abs < 0.001)
-    queue->last_frame_abs = frame_end_abs;
+  /* The encoder baseline and both position counters start together at reset. */
   double frame_delta_mm = frame_end_abs - queue->last_frame_abs;
   queue->last_frame_abs = frame_end_abs;
 
@@ -604,14 +599,11 @@ bool process1msAndOutput(volatile PositionFIFO *queue, int16_t current_voltage,
     queue->inputAccumulator = 100.0f;
   if (queue->inputAccumulator < 0.0f)
     queue->inputAccumulator = 0.0f;
-  int points_to_input = 0;
-  while (queue->inputAccumulator >= 1.0f) {
-    points_to_input++;
-    queue->inputAccumulator -= 1.0f;
-  }
+  int points_to_input = (int)queue->inputAccumulator;
+  queue->inputAccumulator -= points_to_input;
 
   for (int i = 0; i < points_to_input; i++) {
-    queue->cumulativePos_mm += 1.0f;
+    queue->cumulativePos_mm += 1.0;
     if (queue->count >= queue->capacity) {
       queue->tail = (queue->tail + 1) % queue->capacity;
       queue->count--;
@@ -627,54 +619,25 @@ bool process1msAndOutput(volatile PositionFIFO *queue, int16_t current_voltage,
     queue->totalPositionSamples++;
   }
 
-  // ========== 4. 死区通过处理（输出多余点，不丢弃） ==========
-  if (!queue->deadzonePassed && queue->count >= queue->targetQueueLength) {
-    int extra = queue->count - queue->targetQueueLength;
-    if (extra > 0) {
-      int16_t last_voltage = 0;
-      for (int i = 0; i < extra; i++) {
-        last_voltage = queue->buffer[queue->tail].voltage;
-        float point_pos = queue->buffer[queue->tail].position_mm;
-        float true_logical = frame_end_abs - queue->logical_origin_mm;
-        float lag = true_logical - point_pos;
-        queue->totalLagSum += lag;
-        if (fabs(lag) > queue->maxLag_mm)
-          queue->maxLag_mm = fabs(lag);
-        queue->tail = (queue->tail + 1) % queue->capacity;
-        queue->count--;
-        queue->totalOutputs++;
-      }
-      *output_voltage = last_voltage;
-      queue->deadzonePassed = true;
-      queue->outputAccumulator = queue->inputAccumulator;
-      return true;
-    } else {
-      queue->deadzonePassed = true;
-      queue->outputAccumulator = queue->inputAccumulator;
+  if (!queue->deadzonePassed) {
+    if (queue->count < queue->targetQueueLength)
       return false;
-    }
+    queue->deadzonePassed = true;
   }
 
-  // ========== 5. 正常周期输出（位移驱动） ==========
-  if (!queue->deadzonePassed)
-    return false;
-
-  queue->outputAccumulator += frame_delta_mm;
-  int points_to_output = (int)queue->outputAccumulator;
+  int points_to_output = queue->count - queue->targetQueueLength;
   if (points_to_output <= 0)
     return false;
-  queue->outputAccumulator -= points_to_output;
-  // if (points_to_output > queue->count) points_to_output = queue->count;
-  // if (points_to_output > queue->count) {
-  //   queue->underflowCount++;
-  //   points_to_output = queue->count;
-  // }
-  int16_t last_voltage = 0;
+  const double true_logical = frame_end_abs - queue->logical_origin_mm;
   for (int i = 0; i < points_to_output; i++) {
-    last_voltage = queue->buffer[queue->tail].voltage;
-    float point_pos = queue->buffer[queue->tail].position_mm;
-    float true_logical = frame_end_abs - queue->logical_origin_mm;
-    float lag = true_logical - point_pos;
+    queue->output_window[queue->output_window_next] =
+        queue->buffer[queue->tail].voltage;
+    queue->output_window_next =
+        (queue->output_window_next + 1U) % FIFO_OUTPUT_WINDOW_POINTS;
+    if (queue->output_window_count < FIFO_OUTPUT_WINDOW_POINTS)
+      queue->output_window_count++;
+    double point_pos = queue->buffer[queue->tail].position_mm;
+    double lag = true_logical - point_pos;
     queue->totalLagSum += lag;
     if (fabs(lag) > queue->maxLag_mm)
       queue->maxLag_mm = fabs(lag);
@@ -682,7 +645,18 @@ bool process1msAndOutput(volatile PositionFIFO *queue, int16_t current_voltage,
     queue->count--;
     queue->totalOutputs++;
   }
-  *output_voltage = last_voltage;
+  unsigned count = queue->output_window_count;
+  unsigned oldest = (queue->output_window_next + FIFO_OUTPUT_WINDOW_POINTS -
+                     count) % FIFO_OUTPUT_WINDOW_POINTS;
+  int32_t weighted_sum = 0;
+  int32_t weight_sum = 0;
+  for (unsigned i = 0; i < count; i++) {
+    int32_t weight = (int32_t)i + 1;
+    unsigned index = (oldest + i) % FIFO_OUTPUT_WINDOW_POINTS;
+    weighted_sum += weight * queue->output_window[index];
+    weight_sum += weight;
+  }
+  *output_voltage = (int16_t)(weighted_sum / weight_sum);
   return true;
 }
 // 动态设置死区长度（单位：mm）
