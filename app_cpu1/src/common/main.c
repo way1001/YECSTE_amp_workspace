@@ -136,6 +136,7 @@ int main(void)
 {
     amp_map_shared();
 #if AMP_CPU_ID == 1
+    amp_shared()->cpu[1].fifo_diag_seq = 0U;
     (void)TIMER_Init();
 #endif
 #if AMP_CPU_ID == 0

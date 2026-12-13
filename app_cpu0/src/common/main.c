@@ -153,8 +153,28 @@ static void heartbeat_task(void *arg)
             shared->cpu[AMP_CPU_ID].peer_seen = g_peer_heartbeat;
         }
 #if AMP_CPU_ID == 0
-        if ((g_local_heartbeat % 100U) == 0U)
+        if ((g_local_heartbeat % 100U) == 0U) {
             xil_printf("[AMP CPU0] heartbeat=%u CPU1=%u\r\n", (unsigned)g_local_heartbeat, (unsigned)g_peer_heartbeat);
+            static uint32_t last_fifo_diag_seq;
+            uint32_t sequence = shared->cpu[1].fifo_diag_seq;
+            if (sequence == 0U) {
+                last_fifo_diag_seq = 0U;
+            } else if (shared->cpu[1].magic == AMP_MAGIC &&
+                !(sequence & 1U) && sequence != last_fifo_diag_seq) {
+                amp_barrier();
+                uint32_t kind = shared->cpu[1].fifo_diag_kind;
+                uint32_t pulses = shared->cpu[1].fifo_diag_pulses;
+                uint32_t dt_us = shared->cpu[1].fifo_diag_dt_us;
+                amp_barrier();
+                if (sequence == shared->cpu[1].fifo_diag_seq) {
+                    xil_printf("[FIFO] rejected=%u last=%s pulses=%d dt_us=%u\r\n",
+                               (unsigned)(sequence / 2U),
+                               kind == 1U ? "pulse-limit" : "distance-limit",
+                               (int32_t)pulses, (unsigned)dt_us);
+                    last_fifo_diag_seq = sequence;
+                }
+            }
+        }
 #endif
         vTaskDelayUntil(&last, pdMS_TO_TICKS(100));
     }

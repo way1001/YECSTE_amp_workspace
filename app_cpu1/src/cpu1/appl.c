@@ -999,11 +999,13 @@ void APPL_Application(void) {
 
       uint32_t now_us = getSystemTime_us();
       uint32_t dt_us;
+      uint32_t elapsed_us = 0U;
       if (first_time) {
         dt_us = 1000; // 第一次运行，默认 1ms
         first_time = 0;
       } else {
-        dt_us = now_us - last_timestamp_us;
+        elapsed_us = now_us - last_timestamp_us;
+        dt_us = elapsed_us;
         if (dt_us < 500 || dt_us > 2500) {
           dt_us = 1000; // 异常值则使用默认
         }
@@ -1043,7 +1045,7 @@ void APPL_Application(void) {
       float servo_speed = PrimaryRoller0x7001.ActualVelocityS;
 
       if (process1msAndOutput(g_pPositionFIFO, voltage, dt_us, servo_speed,
-                              &outputVoltage)) {
+                              &outputVoltage, elapsed_us)) {
         g_outputThickness = voltage_to_um(outputVoltage);
       }
 

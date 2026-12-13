@@ -3,6 +3,7 @@
  */
 
 #include "position_fifo.h"
+#include "amp_shared.h"
 #include "cpu1_appl_io.h"
 #include "cpu1_realtime_input.h"
 #include "xil_io.h"
@@ -146,16 +147,30 @@ PositionFIFO *initPositionFIFO(int capacity, float deadzoneLength_mm,
   return &g_static_queue;
 }
 
-double getEncoderDeltaMm(volatile PositionFIFO *queue, uint32_t curr_pulse) {
+static void fifo_record_rejection(uint32_t kind, uint32_t pulses, uint32_t dt_us) {
+  volatile AmpSlot *slot = &amp_shared()->cpu[1];
+  uint32_t sequence = slot->fifo_diag_seq;
+  slot->fifo_diag_seq = sequence + 1U;
+  amp_barrier();
+  slot->fifo_diag_kind = kind;
+  slot->fifo_diag_pulses = pulses;
+  slot->fifo_diag_dt_us = dt_us;
+  amp_barrier();
+  slot->fifo_diag_seq = sequence + 2U;
+}
+
+static double getEncoderDeltaMm(volatile PositionFIFO *queue, uint32_t curr_pulse,
+                               uint32_t delta_raw, uint32_t dt_us) {
 
   //   static uint32_t last_print_us = 0;
   // static uint32_t print_count = 0;
-  uint32_t delta_raw = curr_pulse - queue->enc_last_pulse;
   int32_t delta = 0;
   if (delta_raw <= 512U)
     delta = (int32_t)delta_raw;
   else if (delta_raw >= UINT32_MAX - 511U)
     delta = -(int32_t)(0U - delta_raw);
+  else
+    fifo_record_rejection(1U, delta_raw, dt_us);
   // // 限制单次最大位移（例如 35mm）
   // if (abs(delta) > 512) { // 512 脉冲 ≈ 35mm
   //   delta = 0;
@@ -504,13 +519,14 @@ static int16_t correct_voltage_by_speed(int16_t raw_voltage, float cur_speed) {
 
 bool process1msAndOutput(volatile PositionFIFO *queue, int16_t current_voltage,
                          uint32_t dt_us, float servo_speed_rpm,
-                         int16_t *output_voltage) {
+                         int16_t *output_voltage, uint32_t elapsed_us) {
   if (!queue || !output_voltage)
     return false;
 
   // ========== 1. 位移计算 ==========
   uint32_t curr_pulse = Xil_In32(ENC_POSITION);
-  double frame_end_abs = getEncoderDeltaMm(queue, curr_pulse);
+  uint32_t delta_raw = curr_pulse - queue->enc_last_pulse;
+  double frame_end_abs = getEncoderDeltaMm(queue, curr_pulse, delta_raw, elapsed_us);
 
   // /* Test input: 3385 mm/s. Use the same double accumulator as the encoder. */
   // queue->total_accumulated_mm += 3385.0 * dt_us / 1000000.0;
@@ -528,7 +544,7 @@ bool process1msAndOutput(volatile PositionFIFO *queue, int16_t current_voltage,
   //   return true;
   // }
   if (frame_delta_mm > 50.0 || frame_delta_mm < -50.0) {
-    xil_printf("WARN: delta too big!\n");
+    fifo_record_rejection(2U, delta_raw, elapsed_us);
     return false;
   }
   // int32_t delta_mm_int = (int32_t)(frame_delta_mm * 1000.0);

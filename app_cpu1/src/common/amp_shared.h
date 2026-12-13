@@ -5,7 +5,12 @@
 #define AMP_SHARED_BASE 0x3F000000U
 #define AMP_MAGIC 0x59454331U
 /* Each cache line has one writer; the whole 1 MiB section is noncacheable. */
-typedef struct { volatile uint32_t magic, heartbeat, peer_seen, error; volatile uint32_t ecat_init, ecat_cycles, ecat_last_us, ecat_max_us, ecat_stage; uint32_t reserved[7]; } AmpSlot;
+typedef struct {
+  volatile uint32_t magic, heartbeat, peer_seen, error;
+  volatile uint32_t ecat_init, ecat_cycles, ecat_last_us, ecat_max_us, ecat_stage;
+  volatile uint32_t fifo_diag_seq, fifo_diag_kind, fifo_diag_pulses, fifo_diag_dt_us;
+  uint32_t reserved[3];
+} AmpSlot;
 typedef struct { AmpSlot cpu[2]; } AmpShared;
 _Static_assert(sizeof(AmpSlot) == 64, "slot ABI");
 static inline void amp_barrier(void) { __asm__ volatile("dmb sy" ::: "memory"); }

@@ -9,7 +9,8 @@ typedef struct {
   volatile uint32_t magic, heartbeat, peer_seen, error;
   volatile uint32_t ecat_init, ecat_cycles, ecat_last_us, ecat_max_us,
       ecat_stage;
-  uint32_t reserved[7];
+  volatile uint32_t fifo_diag_seq, fifo_diag_kind, fifo_diag_pulses, fifo_diag_dt_us;
+  uint32_t reserved[3];
 } AmpSlot;
 typedef struct {
   AmpSlot cpu[2];

@@ -155,6 +155,6 @@ bool isQueueHealthy(volatile PositionFIFO *queue);
 float getQueueFillRate(volatile PositionFIFO *queue);
 bool process1msAndOutput(volatile PositionFIFO *queue, int16_t current_voltage,
                          uint32_t dt_us, float servo_speed_rpm,
-                         int16_t *output_voltage);
+                         int16_t *output_voltage, uint32_t elapsed_us);
 void setDeadzoneLength(volatile PositionFIFO *queue, float new_length_mm);
 #endif
