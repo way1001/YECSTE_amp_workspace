@@ -32,6 +32,13 @@ extern volatile u8 g_auto_deadzone_start, g_auto_dz_ref_valid;
 extern uint16_t g_auto_dz_trial_mm;
 extern uint32_t g_cpu0_quality_alarm_bits;
 void AutoDeadzoneDiscardRef(void);
+typedef struct {
+    uint16_t state;
+    uint16_t candidate_mm;
+    uint16_t progress_percent;
+    uint16_t reason;
+} AutoDeadzoneTelemetry;
+AutoDeadzoneTelemetry AutoDeadzoneReadTelemetry(void);
 int AutoDeadzoneApply(void);
 
 #ifdef CPU0_MODBUS_COMPAT_DEFINE

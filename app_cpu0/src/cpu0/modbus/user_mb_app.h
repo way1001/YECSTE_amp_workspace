@@ -83,6 +83,10 @@
 #define MB_REG_WEIGHT_INCHING_MEAS_OFFSET  0x21F   /* 寸行段实测重量 → InchingCompCoeff */
 #define MB_REG_WEIGHT_CREEP_MEAS_OFFSET    0x220   /* 低速段实测重量 → CreepCompCoeff   */
 #define MB_REG_AUTO_DZ_APPLY  0x221   /* 自动死区搜索：写 1 = 用户确认将参考值写入死区；读回 1=有参考值可应用 */
+#define MB_REG_AUTO_DZ_STATE       0x222 /* RO: 0 idle, 1 waiting, 2 measuring, 3 restoring, 4 ready, 5 pending */
+#define MB_REG_AUTO_DZ_CANDIDATE   0x223 /* RO: trial deadzone in mm */
+#define MB_REG_AUTO_DZ_PROGRESS    0x224 /* RO: current candidate progress, 0-100 */
+#define MB_REG_AUTO_DZ_REASON      0x225 /* RO: latest search condition or result */
 
 
 // CV 历史区（原全长：0x0300 ~ 0x0363）

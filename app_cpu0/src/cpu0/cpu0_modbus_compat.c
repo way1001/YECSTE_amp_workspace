@@ -38,6 +38,9 @@ typedef struct {
     int64_t sum_deviation;
 } Cpu0SegmentWindow;
 
+/* Store segment means in hundredths of an ADC count. */
+#define CV_SEGMENT_SCALE 100
+
 static int32_t g_cv_window_1m[CPU0_QUALITY_HISTORY_SIZE];
 static int32_t g_cv_window_5m[20];
 static int32_t g_cv_window_10m[10];
@@ -396,7 +399,8 @@ static void cpu0_segment_window_add(Cpu0SegmentWindow *window,
                                     uint32_t *ready)
 {
     int32_t old_average;
-    int32_t deviation;
+    const int32_t nominal_thickness =
+        (reference - (int32_t)ZeroVoltage) * CV_SEGMENT_SCALE;
     double mean;
     double variance;
     if (!window || !cv || !a || !ready) return;
@@ -404,22 +408,23 @@ static void cpu0_segment_window_add(Cpu0SegmentWindow *window,
         old_average = window->values[window->index];
         window->sum -= old_average;
         window->sum_sq -= (int64_t)old_average * old_average;
-        window->sum_deviation -= old_average - (reference - (int32_t)ZeroVoltage);
+        window->sum_deviation -= old_average - nominal_thickness;
     } else {
         ++window->count;
     }
     window->values[window->index] = segment_average;
     window->sum += segment_average;
     window->sum_sq += (int64_t)segment_average * segment_average;
-    deviation = segment_average - (reference - (int32_t)ZeroVoltage);
-    window->sum_deviation += deviation;
+    window->sum_deviation += segment_average - nominal_thickness;
     window->index = (window->index + 1U) % window->capacity;
     if (window->count != window->capacity) return;
-    mean = (double)window->sum / (double)window->capacity;
-    variance = (double)window->sum_sq / (double)window->capacity - mean * mean;
+    mean = ((double)window->sum / CV_SEGMENT_SCALE) / window->capacity;
+    variance = ((double)window->sum_sq / (CV_SEGMENT_SCALE * CV_SEGMENT_SCALE)) /
+               window->capacity - mean * mean;
     if (variance < 0.0) variance = 0.0;
-    *cv = mean > 1.0 ? (int32_t)((sqrt(variance) / mean) * 10000.0 + 0.5) : 0;
-    *a = reference > 1 ? (int32_t)(((double)window->sum_deviation /
+    *cv = mean > 1.0
+        ? (int32_t)((sqrt(variance) / mean) * 10000.0 + 0.5) : 0;
+    *a = reference > 1 ? (int32_t)((((double)window->sum_deviation / CV_SEGMENT_SCALE) /
                                     (double)window->capacity /
                                     (double)reference) * 10000.0 + 0.5) : 0;
     *ready = 1U;
@@ -427,7 +432,8 @@ static void cpu0_segment_window_add(Cpu0SegmentWindow *window,
 
 /* Split the frame at an exact boundary and carry its remainder to the next segment. */
 static int cpu0_segment_accumulate(Cpu0SegmentAccumulator *segment, uint32_t *distance_um,
-                                   int32_t thickness, int32_t *segment_average)
+                                   int32_t thickness, int fractional_cv,
+                                   int32_t *segment_average)
 {
     uint32_t part = segment->target_um - segment->distance_um;
     if (part > *distance_um) part = *distance_um;
@@ -435,7 +441,12 @@ static int cpu0_segment_accumulate(Cpu0SegmentAccumulator *segment, uint32_t *di
     segment->distance_um += part;
     *distance_um -= part;
     if (segment->distance_um != segment->target_um) return 0;
-    *segment_average = (int32_t)(segment->weighted_sum / segment->target_um);
+    if (fractional_cv)
+        *segment_average = (int32_t)(segment->weighted_sum * CV_SEGMENT_SCALE /
+                                     segment->target_um);
+    else
+        *segment_average = (int32_t)(segment->weighted_sum / segment->target_um) *
+                           CV_SEGMENT_SCALE;
     segment->distance_um = 0U;
     segment->weighted_sum = 0;
     return 1;
@@ -456,7 +467,8 @@ static void cpu0_segment_add(Cpu0SegmentAccumulator *segment,
 {
     while (distance_um != 0U) {
         int32_t average, cv_value;
-        if (!cpu0_segment_accumulate(segment, &distance_um, thickness, &average)) return;
+        if (!cpu0_segment_accumulate(segment, &distance_um, thickness,
+                                     1, &average)) return;
         cpu0_segment_window_add(window, average, reference, &cv_value, a, ready);
         if (!*ready) continue;
         *cv = cv_value / cv_divisor;
@@ -502,9 +514,19 @@ volatile int g_adc_ch1_avg;
 #define AUTO_DZ_METRE_UM 1000000U
 #define AUTO_DZ_SEGMENTS 100U
 typedef enum { DZ_IDLE, DZ_WAIT_FIFO, DZ_MEASURE, DZ_RESTORE } AutoDzState;
+typedef enum {
+    DZ_REASON_NONE = 0, DZ_REASON_SPEED, DZ_REASON_NOT_OP, DZ_REASON_DISABLED,
+    DZ_REASON_CANDIDATE, DZ_REASON_FIFO, DZ_REASON_CPU1, DZ_REASON_CONFIG,
+    DZ_REASON_DMA_GAP, DZ_REASON_THICKNESS, DZ_REASON_STOPPED,
+    DZ_REASON_NO_RESULT, DZ_REASON_RESTORE_TIMEOUT
+} AutoDzReason;
 
 uint16_t g_auto_dz_trial_mm;
 static volatile AutoDzState g_dz_state;
+static AutoDeadzoneTelemetry g_dz_telemetry;
+static AutoDzReason g_dz_reason;
+static TickType_t g_dz_restore_started;
+static uint32_t g_dz_restore_guard;
 static volatile uint8_t g_dz_stop;
 static uint16_t g_dz_max, g_dz_step, g_dz_best;
 static int32_t g_dz_best_cv;
@@ -525,12 +547,20 @@ static void auto_dz_reset_window(void)
     g_dz_segment.weighted_sum = 0;
 }
 
+static void auto_dz_begin_restore(void)
+{
+    g_auto_dz_trial_mm = 0U;
+    g_dz_restore_guard = *cpu1_status_guard();
+    g_dz_restore_started = xTaskGetTickCount();
+    g_dz_state = DZ_RESTORE;
+}
+
 static void auto_dz_measure(uint32_t distance_um, int32_t thickness)
 {
     /* Split DMA frames at metre boundaries to accumulate exactly 100 one-metre means. */
     while (distance_um != 0U) {
         int32_t average, cv = 0, a = 0;
-        if (!cpu0_segment_accumulate(&g_dz_segment, &distance_um, thickness, &average)) return;
+        if (!cpu0_segment_accumulate(&g_dz_segment, &distance_um, thickness, 0, &average)) return;
         uint32_t ready = 0U;
         cpu0_segment_window_add(&g_dz_window, average, FrontCalibration, &cv, &a, &ready);
         if (!ready && g_dz_window.count % 10U == 0U) {
@@ -539,15 +569,21 @@ static void auto_dz_measure(uint32_t distance_um, int32_t thickness)
         }
         if (!ready) continue;
         cv /= 2; /* Match the single-core g_cv_1m scaling. */
-        if (g_dz_window.sum > AUTO_DZ_SEGMENTS && cv < g_dz_best_cv) {
+        if (g_dz_window.sum > AUTO_DZ_SEGMENTS * CV_SEGMENT_SCALE && cv < g_dz_best_cv) {
             g_dz_best = g_auto_dz_trial_mm;
             g_dz_best_cv = cv;
         }
         xil_printf("[AutoDZ] candidate=%u mm, CV(x100)=%d, best=%u mm\r\n",
                    (unsigned)g_auto_dz_trial_mm, (int)cv, (unsigned)g_dz_best);
         uint32_t next = (uint32_t)g_auto_dz_trial_mm + g_dz_step;
-        g_auto_dz_trial_mm = next <= g_dz_max ? (uint16_t)next : 0U;
-        g_dz_state = g_auto_dz_trial_mm != 0U ? DZ_WAIT_FIFO : DZ_RESTORE;
+        if (next <= g_dz_max) {
+            g_auto_dz_trial_mm = (uint16_t)next;
+            g_dz_reason = DZ_REASON_CANDIDATE;
+            g_dz_state = DZ_WAIT_FIFO;
+        } else {
+            g_dz_reason = g_dz_best != 0U ? DZ_REASON_NONE : DZ_REASON_NO_RESULT;
+            auto_dz_begin_restore();
+        }
         return;
     }
 }
@@ -578,16 +614,29 @@ static void auto_dz_service(int runtime_valid, uint32_t frame, uint32_t distance
         if (g_dz_state != DZ_IDLE) {
             xil_printf("[AutoDZ] stopped, restoring configured deadzone\r\n");
             g_dz_best = 0U;
-            g_auto_dz_trial_mm = 0U;
-            g_dz_state = DZ_RESTORE;
+            g_dz_reason = DZ_REASON_STOPPED;
+            if (g_dz_state != DZ_RESTORE) auto_dz_begin_restore();
         }
     }
     if (!g_auto_deadzone_start && g_dz_state == DZ_IDLE) return;
     if (!runtime_valid && g_dz_state != DZ_IDLE && g_dz_state != DZ_RESTORE) {
         xil_printf("[AutoDZ] CPU1 status expired, restoring configured deadzone\r\n");
         g_dz_best = 0U;
-        g_auto_dz_trial_mm = 0U;
-        g_dz_state = DZ_RESTORE;
+        g_dz_reason = DZ_REASON_CPU1;
+        auto_dz_begin_restore();
+    }
+    if (g_dz_state == DZ_RESTORE &&
+        xTaskGetTickCount() - g_dz_restore_started >= pdMS_TO_TICKS(2000U)) {
+        g_auto_deadzone_start = 0U;
+        g_dz_reason = DZ_REASON_RESTORE_TIMEOUT;
+        g_dz_state = DZ_IDLE;
+        xil_printf("[AutoDZ] restore confirmation timeout\r\n");
+        return;
+    }
+    if (g_dz_state == DZ_IDLE && !runtime_valid) {
+        g_auto_deadzone_start = 0U;
+        g_dz_reason = DZ_REASON_CPU1;
+        return;
     }
 
     volatile uint32_t *guard = cpu1_status_guard();
@@ -604,13 +653,15 @@ static void auto_dz_service(int runtime_valid, uint32_t frame, uint32_t distance
     }
 
     if (g_dz_state == DZ_RESTORE) {
-        if (status.active_deadzone_mm != DeadZoneLength) {
+        if (!runtime_valid || before == g_dz_restore_guard ||
+            status.active_deadzone_mm != DeadZoneLength) {
             if (auto_dz_wait_log_due())
                 xil_printf("[AutoDZ] restoring: active=%u mm configured=%u mm\r\n",
                            (unsigned)status.active_deadzone_mm, (unsigned)DeadZoneLength);
             return;
         }
         taskENTER_CRITICAL();
+        g_auto_deadzone_start = 0U;
         RealTimeAutoDzRef = g_dz_best;
         g_auto_dz_ref_valid = g_dz_best != 0U;
         g_dz_state = DZ_IDLE;
@@ -622,15 +673,20 @@ static void auto_dz_service(int runtime_valid, uint32_t frame, uint32_t distance
 
     uint64_t speed = cpu0_front_sensor_speed_milli(
         (uint32_t)((float)status.primary_speed_milli * 0.125663706f));
-    int speed_ok = runtime_valid && status.ecat_state == 8U && (StateQuantity & 1U) &&
-        RatedSpeed != 0U && speed >= RatedSpeed * 900U && speed <= RatedSpeed * 1100U;
+    AutoDzReason condition = DZ_REASON_NONE;
+    if (status.ecat_state != 8U) condition = DZ_REASON_NOT_OP;
+    else if (!(StateQuantity & 1U)) condition = DZ_REASON_DISABLED;
+    else if (RatedSpeed == 0U) condition = DZ_REASON_CONFIG;
+    else if (speed < RatedSpeed * 900U || speed > RatedSpeed * 1100U)
+        condition = DZ_REASON_SPEED;
     g_auto_deadzone_start = 0U;
     if (g_dz_state == DZ_IDLE) {
         uint32_t base = AutoDeadzoneBase, range = AutoDeadzoneRange, step = AutoDeadzoneStep;
         uint32_t lower = base > range ? base - range : 1U;
         uint32_t upper = base + range;
         if (upper > CPU1_AUTO_DZ_MAX_MM) upper = CPU1_AUTO_DZ_MAX_MM;
-        if (!speed_ok || !status.active_deadzone_mm || !DeadZoneLength) {
+        if (condition != DZ_REASON_NONE || !status.active_deadzone_mm || !DeadZoneLength) {
+            g_dz_reason = condition != DZ_REASON_NONE ? condition : DZ_REASON_CONFIG;
             xil_printf("[AutoDZ] rejected: AL=0x%x run=%u status=%u speed(x10)=%u rated=%u FIFO=%u configured=%u\r\n",
                        (unsigned)status.ecat_state, (unsigned)(StateQuantity & 1U),
                        (unsigned)runtime_valid, (unsigned)(speed / 100U),
@@ -640,6 +696,7 @@ static void auto_dz_service(int runtime_valid, uint32_t frame, uint32_t distance
         }
         if (base == 0U || base > CPU1_AUTO_DZ_MAX_MM || step == 0U ||
             (upper - lower) / step + 1U > 500U) {
+            g_dz_reason = DZ_REASON_CONFIG;
             xil_printf("[AutoDZ] rejected: base=%u step=%u range=%u mm\r\n",
                        (unsigned)base, (unsigned)step, (unsigned)range);
             return;
@@ -653,20 +710,28 @@ static void auto_dz_service(int runtime_valid, uint32_t frame, uint32_t distance
         g_dz_last_measured_candidate = 0U;
         g_dz_last_log = xTaskGetTickCount();
         g_auto_dz_trial_mm = (uint16_t)lower;
+        g_dz_reason = DZ_REASON_CANDIDATE;
         g_dz_state = DZ_WAIT_FIFO;
         xil_printf("[AutoDZ] started: %u..%u mm, step=%u mm, %u candidates\r\n",
                    (unsigned)lower, (unsigned)upper, (unsigned)step,
                    (unsigned)((upper - lower) / step + 1U));
         return;
     }
-    if (!speed_ok || status.active_deadzone_mm != g_auto_dz_trial_mm ||
-        !status.fifo_deadzone_passed) {
+    if (condition == DZ_REASON_NONE && status.active_deadzone_mm != g_auto_dz_trial_mm)
+        condition = DZ_REASON_CANDIDATE;
+    if (condition == DZ_REASON_NONE && !status.fifo_deadzone_passed)
+        condition = DZ_REASON_FIFO;
+    if (condition != DZ_REASON_NONE) {
+        int interrupted = g_dz_state == DZ_MEASURE;
+        if (interrupted) ++g_dz_interruptions;
+        g_dz_reason = condition;
         g_dz_state = DZ_WAIT_FIFO;
-        if (auto_dz_wait_log_due())
-            xil_printf("[AutoDZ] waiting: trial=%u active=%u FIFO passed=%u speed OK=%u speed(x10)=%u\r\n",
+        if (interrupted || auto_dz_wait_log_due())
+            xil_printf("[AutoDZ] waiting: reason=%u AL=0x%x trial=%u active=%u FIFO=%u speed(x10)=%u progress=%u\r\n",
+                       (unsigned)condition, (unsigned)status.ecat_state,
                        (unsigned)g_auto_dz_trial_mm, (unsigned)status.active_deadzone_mm,
-                       (unsigned)status.fifo_deadzone_passed, (unsigned)speed_ok,
-                       (unsigned)(speed / 100U));
+                       (unsigned)status.fifo_deadzone_passed, (unsigned)(speed / 100U),
+                       (unsigned)g_dz_window.count);
         return;
     }
     if (g_dz_state == DZ_WAIT_FIFO) {
@@ -674,6 +739,7 @@ static void auto_dz_service(int runtime_valid, uint32_t frame, uint32_t distance
         g_dz_frame = frame;
         g_dz_state = DZ_MEASURE;
         if (g_dz_last_measured_candidate != g_auto_dz_trial_mm) {
+            g_dz_reason = DZ_REASON_NONE;
             g_dz_last_measured_candidate = g_auto_dz_trial_mm;
             xil_printf("[AutoDZ] measuring: candidate=%u mm, target=100 m\r\n",
                        (unsigned)g_auto_dz_trial_mm);
@@ -687,6 +753,7 @@ static void auto_dz_service(int runtime_valid, uint32_t frame, uint32_t distance
     if (distance_um == 0U || frame == g_dz_frame) return;
     if (frame - g_dz_frame != 1U || thickness <= 0) {
         ++g_dz_interruptions;
+        g_dz_reason = thickness <= 0 ? DZ_REASON_THICKNESS : DZ_REASON_DMA_GAP;
         auto_dz_reset_window();
     }
     g_dz_frame = frame;
@@ -1033,6 +1100,13 @@ void cpu0_modbus_compat_update(void)
         }
     }
     auto_dz_service(runtime_valid, dz_frame, dz_distance_um, dz_thickness);
+    taskENTER_CRITICAL();
+    g_dz_telemetry.state = (uint16_t)g_dz_state;
+    g_dz_telemetry.candidate_mm = g_auto_dz_trial_mm;
+    g_dz_telemetry.reason = (uint16_t)g_dz_reason;
+    g_dz_telemetry.progress_percent = g_dz_state == DZ_MEASURE
+        ? (uint16_t)g_dz_window.count : 0U;
+    taskEXIT_CRITICAL();
 }
 
     /* Modbus 业务寄存器的 CPU0 镜像；后续由 EEPROM/网页配置统一更新。 */
@@ -1115,6 +1189,21 @@ uint8_t AutoDeadzoneGetState(void)
     return g_auto_deadzone_start || g_dz_state != DZ_IDLE;
 }
 
+AutoDeadzoneTelemetry AutoDeadzoneReadTelemetry(void)
+{
+    taskENTER_CRITICAL();
+    AutoDeadzoneTelemetry telemetry = g_dz_telemetry;
+    if (telemetry.state == DZ_IDLE) {
+        if (g_auto_deadzone_start) {
+            telemetry.state = 5U; /* Start request pending. */
+            telemetry.reason = DZ_REASON_NONE;
+        } else if (g_auto_dz_ref_valid)
+            telemetry.state = 4U; /* Search complete, reference available. */
+    }
+    taskEXIT_CRITICAL();
+    return telemetry;
+}
+
 void AutoDeadzoneStop(void)
 {
     g_auto_deadzone_start = 0U;
@@ -1131,7 +1220,7 @@ void AutoDeadzoneDiscardRef(void)
 
 int AutoDeadzoneApply(void)
 {
-    if (AutoDeadzoneGetState() || !g_auto_dz_ref_valid) return 1;
+    if (AutoDeadzoneGetState() || !g_auto_dz_ref_valid) return 0;
     uint16_t reference = RealTimeAutoDzRef;
     if (!cpu0_save_calibration_value(0x1008U, &DeadZoneLength, reference)) return 0;
     AutoDeadzoneDiscardRef();

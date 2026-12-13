@@ -371,7 +371,12 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
     /* 计算相对索引: 0-8 */
     iRegIndex = usAddress - S_REG_SPEED_CAL_START;
 
+    if (eMode == MB_REG_WRITE && usAddress <= MB_REG_AUTO_DZ_REASON &&
+        usAddress + usNRegs > MB_REG_AUTO_DZ_STATE)
+      return MB_ENOREG;
+
     if (eMode == MB_REG_READ) {
+      AutoDeadzoneTelemetry dz = AutoDeadzoneReadTelemetry();
       /* ----- 批量读取 ----- */
       while (usNRegs > 0) {
         USHORT usRegValue = 0;
@@ -714,6 +719,18 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
         case MB_REG_AUTO_DZ_APPLY:
           /* 0 = 无参考值，1 = 有参考值可应用 */
           usRegValue = g_auto_dz_ref_valid ? 1 : 0;
+          break;
+        case MB_REG_AUTO_DZ_STATE:
+          usRegValue = dz.state;
+          break;
+        case MB_REG_AUTO_DZ_CANDIDATE:
+          usRegValue = dz.candidate_mm;
+          break;
+        case MB_REG_AUTO_DZ_PROGRESS:
+          usRegValue = dz.progress_percent;
+          break;
+        case MB_REG_AUTO_DZ_REASON:
+          usRegValue = dz.reason;
           break;
         default:
           usRegValue = 0;
