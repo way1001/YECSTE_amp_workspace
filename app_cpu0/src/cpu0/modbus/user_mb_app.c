@@ -21,6 +21,7 @@
 #include "user_mb_app.h"
 #include "cpu0_modbus_compat.h"
 #include "cpu0_eeprom_params.h"
+#include "cpu0_ch1_pipeline.h"
 #include "xstatus.h"
 #include "xil_printf.h"
 #include <string.h>
@@ -87,7 +88,6 @@ extern u16 AutoDeadzoneRange;
 extern u16 InchingCompCoeff, CreepCompCoeff;
 extern u16 FrontTensFixedGear, FrontTensChangeGearA;
 
-extern volatile u32 g_spectrum_data[];
 extern volatile int32_t g_cv_5m, g_cv_100m_sliding, g_a_5m, g_a_100m_sliding;
 extern volatile uint16_t g_spec_smooth_export[];
 extern volatile int g_spectrum_ready;
@@ -1215,16 +1215,18 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
       return eStatus;
     }
 
-    /* 计算通道索引: 0-54 */
+    /* Latch once per request. Return zeros until the first complete frame. */
+    Cpu0SpectrumSnapshot frame;
+    int valid = cpu0_ch1_pipeline_read_spectrum(&frame);
     iRegIndex = usAddress - S_REG_SPECTRUM_START;
 
     while (usNRegs > 0) {
-      if (iRegIndex < 55) {
+      if (valid && iRegIndex < CPU0_SPECTRUM_CHANNELS) {
         /*
          * FPGA数据格式: {8'd0, spectrum_amp[15:0], channel[7:0]}
-         * 提取中间16位幅值: (g_spectrum_data[i] >> 8) & 0xFFFF
+         * 提取已发布帧的中间16位幅值
          */
-        u32 raw_data = g_spectrum_data[iRegIndex];
+        u32 raw_data = frame.data[iRegIndex];
         USHORT amplitude = (USHORT)((raw_data >> 8) & 0xFFFF);
 
         *pucRegBuffer++ = (UCHAR)(amplitude >> 8);   /* 幅值高字节 */

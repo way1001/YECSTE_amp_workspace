@@ -806,9 +806,53 @@ static uint32_t g_speed_cal_pending_options;
 static uint32_t g_speed_cal_start_guard;
 static TickType_t g_speed_cal_wait_started;
 
+/* Copy history only when the corresponding ring advances. Write the index
+   after the samples. Even a multi-segment frame may advance several slots. */
+static void cpu0_export_quality(const Cpu0QualitySnapshot *q)
+{
+    g_cv_1m = q->cv_1m_raw;
+    /* 点表称为5m，单核实际使用5m段结果，保持该兼容语义。 */
+    g_cv_5m = q->cv_5m_raw;
+    g_cv_10m = q->cv_10m_raw;
+    g_cv_full = q->cv_full;
+    g_cv_100m_sliding = q->cv_full;
+    g_raw_cv_full = q->cv_full_raw;
+    g_a_1m = q->a_1m;
+    g_a_5m = q->a_5m;
+    g_a_10m = q->a_10m;
+    g_a_full = q->a_full;
+    g_a_100m_sliding = q->a_full;
+    if (g_history_idx != q->history_index) {
+        for (unsigned i = 0; i < CPU0_QUALITY_HISTORY_SIZE; ++i) {
+            g_cv_history[i] = q->cv_history[i];
+            g_a_history[i] = q->a_history[i];
+        }
+        g_history_idx = q->history_index;
+    }
+    if (g_history_idx_1m != q->history_index_1m) {
+        for (unsigned i = 0; i < CPU0_QUALITY_HISTORY_SIZE; ++i) {
+            g_cv_history_1m[i] = q->cv_history_1m[i];
+        }
+        g_history_idx_1m = q->history_index_1m;
+    }
+    if (g_history_idx_5m != q->history_index_5m) {
+        for (unsigned i = 0; i < CPU0_QUALITY_HISTORY_SIZE; ++i) {
+            g_cv_history_5m[i] = q->cv_history_5m[i];
+            g_a_history_5m[i] = q->a_history_5m[i];
+        }
+        g_history_idx_5m = q->history_index_5m;
+        g_history_idx_a5m = q->history_index_5m;
+    }
+    if (g_history_idx_10m != q->history_index_10m) {
+        for (unsigned i = 0; i < CPU0_QUALITY_HISTORY_SIZE; ++i) {
+            g_cv_history_10m[i] = q->cv_history_10m[i];
+        }
+        g_history_idx_10m = q->history_index_10m;
+    }
+}
+
 void cpu0_modbus_compat_update(void)
 {
-    cpu0_ch1_rt_dma_service();
     volatile Cpu1ControlStatus *status = cpu1_status_snapshot();
     if (!(saving & SAVE_SPEED) && g_calibration_status == CALIB_RUNNING) {
         volatile uint32_t *guard = cpu1_status_guard();
@@ -877,6 +921,7 @@ void cpu0_modbus_compat_update(void)
         runtime_seen = 1U;
     }
     int runtime_valid = runtime_seen && now - runtime_last_change < pdMS_TO_TICKS(100U);
+    cpu0_ch1_rt_dma_service(runtime_valid && runtime.primary_speed_milli != 0U);
     /* Reuse the bridge freshness policy even if a request overlaps a CPU1 write. */
     taskENTER_CRITICAL();
     weight_speed_valid = runtime_valid;
@@ -906,66 +951,59 @@ void cpu0_modbus_compat_update(void)
     if (!(saving & SAVE_WEIGHT) && g_weight_cal_status == WEIGHT_CAL_RUNNING &&
         xTaskGetTickCount() - g_weight_cal_last_motion >= pdMS_TO_TICKS(30000U))
         g_weight_cal_status = WEIGHT_CAL_FAIL_TIMEOUT;
-    Cpu0Ch1RealtimeSnapshot snapshot;
+    static Cpu0Ch1RealtimeSnapshot snapshot;
     uint32_t dz_frame = g_last_quality_sample_sequence;
     uint32_t dz_distance_um = 0U;
     int32_t dz_thickness = 0;
-    if (cpu0_ch1_pipeline_read_rt(&snapshot) && snapshot.valid) {
+    int refresh = cpu0_ch1_pipeline_refresh_rt(&snapshot);
+    if (refresh >= 0) {
         static uint32_t last_frame;
         static volatile uint32_t skipped_frames;
-        int new_frame = snapshot.sequence != last_frame;
-        if (new_frame) {
+        if (refresh > 0) {
             skipped_frames += snapshot.sequence - last_frame - 1U;
             last_frame = snapshot.sequence;
-        }
-        int32_t sum = 0;
-        snapshot.minimum = snapshot.maximum = snapshot.samples[0];
-        for (unsigned i = 0; i < snapshot.sample_count; ++i) {
-            int32_t sample = snapshot.samples[i];
-            sum += sample;
-            if (sample < snapshot.minimum) snapshot.minimum = sample;
-            if (sample > snapshot.maximum) snapshot.maximum = sample;
-        }
-        snapshot.average = sum / (int32_t)snapshot.sample_count;
-        if (new_frame) {
             taskENTER_CRITICAL();
             g_adc_ch1_avg = snapshot.average;
             front_sample_tick = xTaskGetTickCount();
             front_sample_seen = 1U;
-            taskEXIT_CRITICAL();
-        }
-        taskENTER_CRITICAL();
-        if (new_frame && runtime_valid && !(saving & SAVE_WEIGHT) &&
-            g_weight_cal_status == WEIGHT_CAL_RUNNING) {
-            /* Single-core weight calibration integrates primary roller speed
-             * once per 20 ms CH1 frame and averages those same frames. */
-            if (runtime.primary_speed_milli == 0U) {
-                g_weight_cal_status = WEIGHT_CAL_FAIL_ZERO;
-            } else {
-                float speed_mm_s = runtime.primary_speed_milli *
-                    (40.0f * 3.1415926535f) / 60000.0f;
-                uint32_t distance_mm = (uint32_t)(speed_mm_s * 0.02f);
-                if (distance_mm != 0U) {
-                    g_weight_cal_last_motion = xTaskGetTickCount();
-                    g_cal_distance_mm += distance_mm;
-                    if (g_cal_distance_mm > g_cal_target_mm)
-                        g_cal_distance_mm = g_cal_target_mm;
-                    g_weight_cal_distance_mm = (uint32_t)g_cal_distance_mm;
-                    g_weight_cal_progress = (int32_t)(g_cal_distance_mm * 100U / g_cal_target_mm);
-                    g_cal_sum += snapshot.average;
-                    ++g_cal_count;
-                    if (g_cal_distance_mm == g_cal_target_mm) {
-                        g_weight_cal_result = (int32_t)(g_cal_sum / (int64_t)g_cal_count);
-                        g_weight_cal_progress = 99;
-                        saving |= SAVE_WEIGHT;
-                        xTaskNotify(save_task, SAVE_WEIGHT, eSetBits);
+            if (runtime_valid && !(saving & SAVE_WEIGHT) &&
+                g_weight_cal_status == WEIGHT_CAL_RUNNING) {
+                /* Single-core weight calibration integrates primary roller speed
+                 * once per 20 ms CH1 frame and averages those same frames. */
+                if (runtime.primary_speed_milli == 0U) {
+                    g_weight_cal_status = WEIGHT_CAL_FAIL_ZERO;
+                } else {
+                    float speed_mm_s = runtime.primary_speed_milli *
+                        (40.0f * 3.1415926535f) / 60000.0f;
+                    uint32_t distance_mm = (uint32_t)(speed_mm_s * 0.02f);
+                    if (distance_mm != 0U) {
+                        g_weight_cal_last_motion = xTaskGetTickCount();
+                        g_cal_distance_mm += distance_mm;
+                        if (g_cal_distance_mm > g_cal_target_mm)
+                            g_cal_distance_mm = g_cal_target_mm;
+                        g_weight_cal_distance_mm = (uint32_t)g_cal_distance_mm;
+                        g_weight_cal_progress = (int32_t)(g_cal_distance_mm * 100U / g_cal_target_mm);
+                        g_cal_sum += snapshot.average;
+                        ++g_cal_count;
+                        if (g_cal_distance_mm == g_cal_target_mm) {
+                            g_weight_cal_result = (int32_t)(g_cal_sum / (int64_t)g_cal_count);
+                            g_weight_cal_progress = 99;
+                            saving |= SAVE_WEIGHT;
+                            xTaskNotify(save_task, SAVE_WEIGHT, eSetBits);
+                        }
                     }
                 }
             }
+            taskEXIT_CRITICAL();
         }
-        taskEXIT_CRITICAL();
+        /* Spectrum stability is measured in bridge passes, not DMA frames. */
+        if (runtime_valid && runtime_read_ok)
+            cpu0_ch1_spectrum_service(runtime.primary_speed_milli, runtime.status_sequence);
+
+        /* A new raw frame may precede a valid CPU1 sample. Keep the quality
+           cursor separate so that the first valid pass can still consume it. */
         static Cpu0QualitySnapshot quality;
-        {
+        if (runtime_valid && (!quality.valid || snapshot.sequence != g_last_quality_sample_sequence)) {
             quality.sequence = snapshot.sequence;
             quality.valid = 1U;
             quality.sample_count = snapshot.sample_count;
@@ -975,182 +1013,147 @@ void cpu0_modbus_compat_update(void)
             quality.dma_ioc_count = snapshot.dma_ioc_count;
             quality.dma_error_count = snapshot.dma_error_count;
             quality.dma_restart_count = snapshot.dma_restart_count;
-            g_cv_1m = quality.cv_1m_raw;
-            /* 点表称为5m，单核实际使用5m段结果，保持该兼容语义。 */
-            g_cv_5m = quality.cv_5m_raw;
-            g_cv_10m = quality.cv_10m_raw;
-            g_cv_full = quality.cv_full;
-            g_cv_100m_sliding = quality.cv_full;
-            g_raw_cv_full = quality.cv_full_raw;
-            g_a_1m = quality.a_1m;
-            g_a_5m = quality.a_5m;
-            g_a_10m = quality.a_10m;
-            g_a_full = quality.a_full;
-            g_a_100m_sliding = quality.a_full;
-            g_history_idx = quality.history_index;
-            g_history_idx_1m = quality.history_index_1m;
-            g_history_idx_5m = quality.history_index_5m;
-            g_history_idx_10m = quality.history_index_10m;
-            g_history_idx_a5m = quality.history_index_5m;
-            for (unsigned i = 0U; i < CPU0_QUALITY_HISTORY_SIZE; ++i) {
-                g_cv_history[i] = quality.cv_history[i];
-                g_cv_history_1m[i] = quality.cv_history_1m[i];
-                g_cv_history_5m[i] = quality.cv_history_5m[i];
-                g_cv_history_10m[i] = quality.cv_history_10m[i];
-                g_a_history[i] = quality.a_history[i];
-                g_a_history_5m[i] = quality.a_history_5m[i];
-            }
             quality.thickness_raw = snapshot.average - (int32_t)ZeroVoltage;
             quality.thickness_deviation = snapshot.average - (int32_t)FrontCalibration;
-            if (runtime_valid) {
-                const Cpu0RealtimeSnapshot control = runtime;
-                if (runtime_read_ok)
-                    cpu0_ch1_spectrum_service(control.primary_speed_milli,
-                                              control.status_sequence);
-                quality.position_mm = control.position_mm;
-                quality.speed_milli = control.primary_speed_milli;
-                quality.velocity_rpm_milli = control.primary_speed_milli;
-                quality.alarm_bits = (control.alarm_bits & (CPU0_ALARM_D | CPU0_ALARM_ENC)) |
-                    g_cpu0_quality_alarm_bits;
-                quality.d_alarm_value = control.d_alarm_value;
-                /* 单核使用 40 mm 罗拉周长，RPM 转 m/min 后再放大 1000。 */
-                quality.line_speed_milli = (uint32_t)
-                    ((float)control.primary_speed_milli * 40.0f * 3.1415926535f * 0.001f);
-                /* RT DMA 为 100 点、5 kHz，当前帧周期为 20 ms。 */
-                quality.frame_distance_milli = (uint32_t)
-                    ((float)quality.line_speed_milli * (1000.0f / 60.0f) * 0.02f);
-                if (snapshot.sequence != g_last_quality_sample_sequence) {
-                    g_last_quality_sample_sequence = snapshot.sequence;
-                    dz_frame = snapshot.sequence;
-                    const uint64_t front_speed_milli =
-                        cpu0_front_sensor_speed_milli(quality.line_speed_milli);
-                    /* m/min x1000 converted to micrometres per 20 ms frame. */
-                    const uint64_t front_distance_um = front_speed_milli / 3U;
-                    dz_distance_um = front_distance_um <= UINT32_MAX
-                        ? (uint32_t)front_distance_um : 0U;
-                    dz_thickness = snapshot.average - (int32_t)ZeroVoltage;
-                    {
-                        uint32_t local_alarm_bits =
-                            cpu0_process_rt_quality(&snapshot, &control, &quality);
-                        RealTimeFWD = quality.sample_average < 0 ? 0U :
-                            (quality.sample_average > 65535 ? 65535U :
-                             (USHORT)quality.sample_average);
-                        RealTimeDefectCount_2h = quality.defect_count > 65535U ?
-                            65535U : (USHORT)quality.defect_count;
-                        RealTimeDefectCount_Prev1 = quality.defect_history[1] > 65535U ?
-                            65535U : (USHORT)quality.defect_history[1];
-                        RealTimeDefectCount_Prev2 = quality.defect_history[2] > 65535U ?
-                            65535U : (USHORT)quality.defect_history[2];
-                        RealTimeDefectCount_Prev3 = quality.defect_history[3] > 65535U ?
-                            65535U : (USHORT)quality.defect_history[3];
-                        RealTimeDefectCount_Prev4 = quality.defect_history[4] > 65535U ?
-                            65535U : (USHORT)quality.defect_history[4];
-                        RealTimeDefectCount_Prev5 = quality.defect_history[5] > 65535U ?
-                            65535U : (USHORT)quality.defect_history[5];
-                        RealTimeCVAlarm = quality.cv_alarm_value < 0 ? 0U :
-                            (quality.cv_alarm_value > 65535 ? 65535U :
-                             (USHORT)quality.cv_alarm_value);
-                        RealTimeASAlarm = (USHORT)(int16_t)(quality.as_alarm_value < -32768 ?
-                            -32768 : (quality.as_alarm_value > 32767 ? 32767 :
-                             quality.as_alarm_value));
-                        RealTimeTP2Alarm = quality.tp2_alarm_value < 0 ? 0U :
-                            (quality.tp2_alarm_value > 65535 ? 65535U :
-                             (USHORT)quality.tp2_alarm_value);
-                        RealTimeStopLength = g_rt_stop_distance_milli / 1000U > 65535U ?
-                            65535U : (USHORT)(g_rt_stop_distance_milli / 1000U);
-                        {
-                            int32_t d_value = quality.d_alarm_value;
-                            if (d_value < -32768) d_value = -32768;
-                            if (d_value > 32767) d_value = 32767;
-                            RealTimeDAlarm = (USHORT)(int16_t)d_value;
-                        }
-                        g_last_quality_frame_tick = xTaskGetTickCount();
-                        g_cpu0_quality_alarm_bits = local_alarm_bits &
-                            (CPU0_ALARM_STOP | CPU0_QUALITY_ALARM_MASK);
-                        RealTimeAlarmStatus = (USHORT)local_alarm_bits;
-                    }
-                    int valid_thickness = quality.thickness_raw >= 0 && quality.thickness_raw <= 10000;
-                    int statistics_enabled = front_distance_um != 0U &&
-                        front_distance_um <= UINT32_MAX - 100000000U &&
-                        front_speed_milli >= (uint32_t)RatedSpeed * 900U && valid_thickness;
-                    static int32_t previous_thickness[2];
-                    static unsigned previous_count;
-                    static uint32_t previous_sequence;
-                    int32_t statistics_thickness = quality.thickness_raw;
-                    if (!statistics_enabled || quality.sample_count == 0U ||
-                        snapshot.sequence - previous_sequence != 1U)
-                        previous_count = 0U;
-                    if (statistics_enabled && quality.sample_count != 0U) {
-                        /* Average up to three consecutive frames after spike rejection. */
-                        for (unsigned j = 0U; j < previous_count; ++j)
-                            statistics_thickness += previous_thickness[j];
-                        int32_t count = (int32_t)previous_count + 1;
-                        statistics_thickness = (statistics_thickness + count / 2) / count;
-                        previous_thickness[1] = previous_thickness[0];
-                        previous_thickness[0] = quality.thickness_raw;
-                        if (previous_count < 2U) ++previous_count;
-                    }
-                    previous_sequence = snapshot.sequence;
-                    if (statistics_enabled) {
-                        uint32_t distance_um = (uint32_t)front_distance_um;
-                        cpu0_segment_add(&g_segment_1m, &g_segment_window_1m,
-                                         distance_um,
-                                         statistics_thickness,
-                                         FrontCalibration, &quality.cv_1m_raw,
-                                         &quality.a_1m, &quality.window_1m_ready,
-                                         quality.cv_history_1m, quality.a_history_1m,
-                                         &quality.history_index_1m, 2U);
-                        cpu0_segment_add(&g_segment_5m, &g_segment_window_5m,
-                                         distance_um,
-                                         statistics_thickness,
-                                         FrontCalibration, &quality.cv_5m_raw,
-                                         &quality.a_5m, &quality.window_5m_ready,
-                                         quality.cv_history_5m, quality.a_history_5m,
-                                         &quality.history_index_5m, 2U);
-                        cpu0_segment_add(&g_segment_10m, &g_segment_window_10m,
-                                         distance_um,
-                                         statistics_thickness,
-                                         FrontCalibration, &quality.cv_10m_raw,
-                                         &quality.a_10m, &quality.window_10m_ready,
-                                         quality.cv_history_10m, quality.a_history_10m,
-                                         &quality.history_index_10m, 1U);
-                        if (quality.window_1m_ready)
-                            quality.window_1m_count = g_segment_window_1m.capacity;
-                        if (quality.window_5m_ready)
-                            quality.window_5m_count = g_segment_window_5m.capacity;
-                        if (quality.window_10m_ready)
-                            quality.window_10m_count = g_segment_window_10m.capacity;
-                    }
-                    if (statistics_enabled) {
-                        g_full_distance_milli += (uint32_t)front_distance_um;
-                        /* Full-length statistics use the frame before cross-frame averaging. */
-                        g_full_raw_sum += quality.thickness_raw;
-                        g_full_raw_sum_sq += (int64_t)quality.thickness_raw * quality.thickness_raw;
-                        g_full_deviation_sum += quality.thickness_deviation;
-                        ++g_full_count;
-                        if (g_full_distance_milli >= 100000000U) {
-                            cpu0_calc_cv_a(g_full_raw_sum, g_full_raw_sum_sq, g_full_count,
-                                           g_full_deviation_sum, FrontCalibration,
-                                           &quality.cv_full_raw, &quality.a_full);
-                            quality.cv_full = cpu0_cv_display(quality.cv_full_raw, &g_full_cv_ema);
-                            g_full_stats_valid = 1U;
-                            quality.cv_history[quality.history_index] = (uint16_t)quality.cv_full;
-                            quality.a_history[quality.history_index] =
-                                quality.a_full < -32768 ? -32768 : (quality.a_full > 32767 ? 32767 : (int16_t)quality.a_full);
-                            quality.history_index = (uint8_t)((quality.history_index + 1U) % CPU0_QUALITY_HISTORY_SIZE);
-                            g_full_distance_milli = 0U;
-                            g_full_raw_sum = 0;
-                            g_full_raw_sum_sq = 0;
-                            g_full_deviation_sum = 0;
-                            g_full_count = 0U;
-                        }
-                    }
+            const Cpu0RealtimeSnapshot control = runtime;
+            quality.position_mm = control.position_mm;
+            quality.speed_milli = control.primary_speed_milli;
+            quality.velocity_rpm_milli = control.primary_speed_milli;
+            quality.alarm_bits = (control.alarm_bits & (CPU0_ALARM_D | CPU0_ALARM_ENC)) |
+                g_cpu0_quality_alarm_bits;
+            quality.d_alarm_value = control.d_alarm_value;
+            /* 单核使用 40 mm 罗拉周长，RPM 转 m/min 后再放大 1000。 */
+            quality.line_speed_milli = (uint32_t)
+                ((float)control.primary_speed_milli * 40.0f * 3.1415926535f * 0.001f);
+            /* RT DMA 为 100 点、5 kHz，当前帧周期为 20 ms。 */
+            quality.frame_distance_milli = (uint32_t)
+                ((float)quality.line_speed_milli * (1000.0f / 60.0f) * 0.02f);
+            g_last_quality_sample_sequence = snapshot.sequence;
+            dz_frame = snapshot.sequence;
+            const uint64_t front_speed_milli =
+                cpu0_front_sensor_speed_milli(quality.line_speed_milli);
+            /* m/min x1000 converted to micrometres per 20 ms frame. */
+            const uint64_t front_distance_um = front_speed_milli / 3U;
+            dz_distance_um = front_distance_um <= UINT32_MAX
+                ? (uint32_t)front_distance_um : 0U;
+            dz_thickness = snapshot.average - (int32_t)ZeroVoltage;
+            {
+                uint32_t local_alarm_bits =
+                    cpu0_process_rt_quality(&snapshot, &control, &quality);
+                RealTimeFWD = quality.sample_average < 0 ? 0U :
+                    (quality.sample_average > 65535 ? 65535U :
+                     (USHORT)quality.sample_average);
+                RealTimeDefectCount_2h = quality.defect_count > 65535U ?
+                    65535U : (USHORT)quality.defect_count;
+                RealTimeDefectCount_Prev1 = quality.defect_history[1] > 65535U ?
+                    65535U : (USHORT)quality.defect_history[1];
+                RealTimeDefectCount_Prev2 = quality.defect_history[2] > 65535U ?
+                    65535U : (USHORT)quality.defect_history[2];
+                RealTimeDefectCount_Prev3 = quality.defect_history[3] > 65535U ?
+                    65535U : (USHORT)quality.defect_history[3];
+                RealTimeDefectCount_Prev4 = quality.defect_history[4] > 65535U ?
+                    65535U : (USHORT)quality.defect_history[4];
+                RealTimeDefectCount_Prev5 = quality.defect_history[5] > 65535U ?
+                    65535U : (USHORT)quality.defect_history[5];
+                RealTimeCVAlarm = quality.cv_alarm_value < 0 ? 0U :
+                    (quality.cv_alarm_value > 65535 ? 65535U :
+                     (USHORT)quality.cv_alarm_value);
+                RealTimeASAlarm = (USHORT)(int16_t)(quality.as_alarm_value < -32768 ?
+                    -32768 : (quality.as_alarm_value > 32767 ? 32767 :
+                     quality.as_alarm_value));
+                RealTimeTP2Alarm = quality.tp2_alarm_value < 0 ? 0U :
+                    (quality.tp2_alarm_value > 65535 ? 65535U :
+                     (USHORT)quality.tp2_alarm_value);
+                RealTimeStopLength = g_rt_stop_distance_milli / 1000U > 65535U ?
+                    65535U : (USHORT)(g_rt_stop_distance_milli / 1000U);
+                {
+                    int32_t d_value = quality.d_alarm_value;
+                    if (d_value < -32768) d_value = -32768;
+                    if (d_value > 32767) d_value = 32767;
+                    RealTimeDAlarm = (USHORT)(int16_t)d_value;
                 }
-                /* 窗口累计必须使用主速度和真实 DMA 帧周期换算距离。
-                 * position_mm 是控制侧输入，暂不作为质量窗口触发源。 */
-                if (snapshot.sequence != g_last_quality_sample_sequence)
-                    g_last_quality_sample_sequence = snapshot.sequence;
+                g_last_quality_frame_tick = xTaskGetTickCount();
+                g_cpu0_quality_alarm_bits = local_alarm_bits &
+                    (CPU0_ALARM_STOP | CPU0_QUALITY_ALARM_MASK);
+                RealTimeAlarmStatus = (USHORT)local_alarm_bits;
             }
+            int valid_thickness = quality.thickness_raw >= 0 && quality.thickness_raw <= 10000;
+            int statistics_enabled = front_distance_um != 0U &&
+                front_distance_um <= UINT32_MAX - 100000000U &&
+                front_speed_milli >= (uint32_t)RatedSpeed * 900U && valid_thickness;
+            static int32_t previous_thickness[2];
+            static unsigned previous_count;
+            static uint32_t previous_sequence;
+            int32_t statistics_thickness = quality.thickness_raw;
+            if (!statistics_enabled || quality.sample_count == 0U ||
+                snapshot.sequence - previous_sequence != 1U)
+                previous_count = 0U;
+            if (statistics_enabled && quality.sample_count != 0U) {
+                /* Average up to three consecutive frames after spike rejection. */
+                for (unsigned j = 0U; j < previous_count; ++j)
+                    statistics_thickness += previous_thickness[j];
+                int32_t count = (int32_t)previous_count + 1;
+                statistics_thickness = (statistics_thickness + count / 2) / count;
+                previous_thickness[1] = previous_thickness[0];
+                previous_thickness[0] = quality.thickness_raw;
+                if (previous_count < 2U) ++previous_count;
+            }
+            previous_sequence = snapshot.sequence;
+            if (statistics_enabled) {
+                uint32_t distance_um = (uint32_t)front_distance_um;
+                cpu0_segment_add(&g_segment_1m, &g_segment_window_1m,
+                                 distance_um,
+                                 statistics_thickness,
+                                 FrontCalibration, &quality.cv_1m_raw,
+                                 &quality.a_1m, &quality.window_1m_ready,
+                                 quality.cv_history_1m, quality.a_history_1m,
+                                 &quality.history_index_1m, 2U);
+                cpu0_segment_add(&g_segment_5m, &g_segment_window_5m,
+                                 distance_um,
+                                 statistics_thickness,
+                                 FrontCalibration, &quality.cv_5m_raw,
+                                 &quality.a_5m, &quality.window_5m_ready,
+                                 quality.cv_history_5m, quality.a_history_5m,
+                                 &quality.history_index_5m, 2U);
+                cpu0_segment_add(&g_segment_10m, &g_segment_window_10m,
+                                 distance_um,
+                                 statistics_thickness,
+                                 FrontCalibration, &quality.cv_10m_raw,
+                                 &quality.a_10m, &quality.window_10m_ready,
+                                 quality.cv_history_10m, quality.a_history_10m,
+                                 &quality.history_index_10m, 1U);
+                if (quality.window_1m_ready)
+                    quality.window_1m_count = g_segment_window_1m.capacity;
+                if (quality.window_5m_ready)
+                    quality.window_5m_count = g_segment_window_5m.capacity;
+                if (quality.window_10m_ready)
+                    quality.window_10m_count = g_segment_window_10m.capacity;
+            }
+            if (statistics_enabled) {
+                g_full_distance_milli += (uint32_t)front_distance_um;
+                /* Full-length statistics use the frame before cross-frame averaging. */
+                g_full_raw_sum += quality.thickness_raw;
+                g_full_raw_sum_sq += (int64_t)quality.thickness_raw * quality.thickness_raw;
+                g_full_deviation_sum += quality.thickness_deviation;
+                ++g_full_count;
+                if (g_full_distance_milli >= 100000000U) {
+                    cpu0_calc_cv_a(g_full_raw_sum, g_full_raw_sum_sq, g_full_count,
+                                   g_full_deviation_sum, FrontCalibration,
+                                   &quality.cv_full_raw, &quality.a_full);
+                    quality.cv_full = cpu0_cv_display(quality.cv_full_raw, &g_full_cv_ema);
+                    g_full_stats_valid = 1U;
+                    quality.cv_history[quality.history_index] = (uint16_t)quality.cv_full;
+                    quality.a_history[quality.history_index] =
+                        quality.a_full < -32768 ? -32768 : (quality.a_full > 32767 ? 32767 : (int16_t)quality.a_full);
+                    quality.history_index = (uint8_t)((quality.history_index + 1U) % CPU0_QUALITY_HISTORY_SIZE);
+                    g_full_distance_milli = 0U;
+                    g_full_raw_sum = 0;
+                    g_full_raw_sum_sq = 0;
+                    g_full_deviation_sum = 0;
+                    g_full_count = 0U;
+                }
+            }
+            cpu0_export_quality(&quality);
             quality.sample_sequence = snapshot.sequence;
             cpu0_quality_snapshot_publish(&quality);
         }

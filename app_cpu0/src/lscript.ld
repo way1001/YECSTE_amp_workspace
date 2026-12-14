@@ -239,6 +239,8 @@ SECTIONS
    *(.bss.*)
    *(.gnu.linkonce.b.*)
    *(COMMON)
+   /* Keep DMA2 driver/watchdog state after the address-sensitive RX buffers. */
+   *(.cpu0_rt_state)
    __bss_end = .;
 } > ps7_ddr_0_memory_0
 

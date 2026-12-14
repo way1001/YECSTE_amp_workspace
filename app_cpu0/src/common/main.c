@@ -196,6 +196,8 @@ static void heartbeat_task(void *arg)
 #if AMP_CPU_ID == 0
         if ((g_local_heartbeat % 100U) == 0U) {
             xil_printf("[AMP CPU0] heartbeat=%u CPU1=%u\r\n", (unsigned)g_local_heartbeat, (unsigned)g_peer_heartbeat);
+            cpu0_spectrum_report_fault();
+            cpu0_rt_report_fault();
             if (shared->cpu[1].magic == AMP_MAGIC) report_timing();
             static uint32_t last_fifo_diag_seq;
             uint32_t sequence = shared->cpu[1].fifo_diag_seq;

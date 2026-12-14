@@ -19,6 +19,8 @@ typedef struct { uint32_t sequence; uint32_t valid; uint32_t data[CPU0_SPECTRUM_
 int cpu0_ch1_pipeline_init(void);
 void cpu0_ch1_pipeline_publish_rt(const Cpu0Ch1RealtimeSnapshot *value);
 void cpu0_ch1_pipeline_publish_spectrum(const Cpu0SpectrumSnapshot *value);
-int cpu0_ch1_pipeline_read_rt(Cpu0Ch1RealtimeSnapshot *out);
+/* Caller owns a zero-initialized cache. Returns 1 for a new coherent frame,
+   0 for unchanged, -1 for an invalid or interrupted read. */
+int cpu0_ch1_pipeline_refresh_rt(Cpu0Ch1RealtimeSnapshot *cache);
 int cpu0_ch1_pipeline_read_spectrum(Cpu0SpectrumSnapshot *out);
 #endif
