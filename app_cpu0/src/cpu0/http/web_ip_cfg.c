@@ -5,6 +5,7 @@ extern volatile int g_adc_ch1_avg;
 #include "FreeRTOS.h"
 #include "auth.h"
 #include "cpu0_modbus_compat.h"
+#include "cpu0_eeprom_params.h"
 #include "cpu0_realtime_snapshot.h"
 #include "eeprom.h"
 #include "event_groups.h"
@@ -609,189 +610,73 @@ static const char *cgi_logout(int idx, int n, char *pc[], char *pv[]) {
   // return response;
 }
 
-// 新增：模拟TG传感器读取函数（实际项目中替换为硬件驱动）
 static int16_t read_tg_sensor_value(void) {
-  // 这里替换为你的TG传感器硬件读取逻辑
-  // 示例：读取ADC值/传感器寄存器值等
-  // 模拟：返回当前实测值（可根据硬件接口修改）
-  int16_t tg_raw_value = 0;
+  return (int16_t)g_adc_ch0_avg;
+}
 
-  // 示例：如果是ADC读取，替换为实际ADC读取代码
-  // tg_raw_value = adc_read(TG_SENSOR_CHANNEL);
+static const char *cgi_text_response(const char *message);
 
-  // 模拟值（实际项目删除此段，替换为真实读取）
-  // tg_raw_value = (int16_t)(rand() % (6000 - 2000 + 1)) + 2000; //
-  // 2000-6000范围模拟
-
-  tg_raw_value = g_adc_ch0_avg;
-
-  return tg_raw_value;
+static const char *calibration_type(int n, char *pc[], char *pv[]) {
+  const char *type = NULL;
+  for (int i = 0; i < n; ++i) {
+    if (strcmp(pc[i], "type") != 0) continue;
+    if (type || !pv[i]) return NULL;
+    type = pv[i];
+  }
+  return type;
 }
 
 static const char *cgi_tgcali(int idx, int n, char *pc[], char *pv[]) {
   (void)idx;
-  char *cal_type = NULL;
-
-  int need_write_eeprom = 0;
-
-  // 1. 解析标定类型参数（zero/ceiling/floor）
-  for (int i = 0; i < n; i++) {
-    if (strcmp(pc[i], "type") == 0 && pv[i] != NULL) {
-      cal_type = pv[i];
-      break;
-    }
-  }
-
-  if (cal_type == NULL) {
-    snprintf(g_web_resp_buf, sizeof(g_web_resp_buf), "错误：未指定标定类型");
+  const char *type = calibration_type(n, pc, pv);
+  if (!type) return cgi_text_response("错误：未指定唯一标定类型");
+  unsigned index;
+  const char *label;
+  if (strcmp(type, "zero") == 0) {
+    index = PARAM_TG_ZERO;
+    label = "零点";
+  } else if (strcmp(type, "ceiling") == 0) {
+    index = PARAM_TG_CEILING;
+    label = "上限";
+  } else if (strcmp(type, "floor") == 0) {
+    index = PARAM_TG_FLOOR;
+    label = "下限";
   } else {
-    // 读取当前TG传感器实测值
-    int16_t current_tg_value = read_tg_sensor_value();
-    xil_printf("[TG Calibration] 读取到当前TG值: %d ×0.001um\n",
-               current_tg_value);
-
-    // 根据类型写入对应参数
-    if (strcmp(cal_type, "zero") == 0) {
-      current_config.tg_zero = current_tg_value;
-      TGCalibrationZero = current_tg_value;
-      need_write_eeprom = 1;
-      snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
-               "零点标定成功！写入值: %d ×0.001um", current_tg_value);
-    } else if (strcmp(cal_type, "ceiling") == 0) {
-      current_config.tg_ceiling = current_tg_value;
-      TGCalibrationCeiling = current_tg_value;
-      need_write_eeprom = 1;
-      snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
-               "上限标定成功！写入值: %d ×0.001um", current_tg_value);
-    } else if (strcmp(cal_type, "floor") == 0) {
-      current_config.tg_floor = current_tg_value;
-      TGCalibrationFloor = current_tg_value;
-      need_write_eeprom = 1;
-      snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
-               "下限标定成功！写入值: %d ×0.001um", current_tg_value);
-    } else {
-      snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
-               "错误：无效的标定类型 %s", cal_type);
-    }
-
-    // 更新实时标定值
-    TGCalibrationCurrent = current_tg_value;
-
-    if (need_write_eeprom) {
-      int index = 0;
-      u16 eeprom_addr = 0x00;
-      int modbus_eeprom_index = 0;
-      u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
-      memset(WriteBuffer, 0, sizeof(WriteBuffer)); // 清空缓冲区，防止脏数据
-
-      // 1. 确定对应变量的EEPROM存储地址（需和device_data_init读取地址一致）
-      if (strcmp(cal_type, "zero") == 0) {
-        // 示例：TGCalibrationZero 存储地址 0x102C（可根据你的实际读取地址修改）
-        eeprom_addr = 0x1018;
-        modbus_eeprom_index = 12;
-      } else if (strcmp(cal_type, "ceiling") == 0) {
-        // 示例：TGCalibrationCeiling 存储地址
-        // 0x102E（每个u16占2字节，依次递增）
-        eeprom_addr = 0x101A;
-        modbus_eeprom_index = 13;
-      } else if (strcmp(cal_type, "floor") == 0) {
-        // 示例：TGCalibrationFloor 存储地址 0x1030
-        eeprom_addr = 0x101C;
-        modbus_eeprom_index = 14;
-      }
-
-      WriteBuffer[index++] = (u8)(eeprom_addr >> 8);
-      WriteBuffer[index++] = (u8)(eeprom_addr);
-
-      // 3. 写入标定值（低字节在前，高字节在后，和读取格式对齐，兼容int16_t）
-      WriteBuffer[index++] = (u8)((u16)current_tg_value & 0xFF);
-      WriteBuffer[index++] = (u8)((u16)current_tg_value >> 8);
-
-      int eeprom_status = EepromWriteData(WriteBuffer, index);
-      if (eeprom_status == XST_SUCCESS) {
-
-        usSRegHoldEEPROMBuf[modbus_eeprom_index] = current_tg_value;
-        xil_printf(
-            "[TG Calibration] 标定值成功写入EEPROM地址 0x%04X（共%d字节）\n",
-            eeprom_addr, index);
-      } else {
-        xil_printf("[TG Calibration] 标定值写入EEPROM失败！状态码：%d\n",
-                   eeprom_status);
-      }
-    }
+    return cgi_text_response("错误：无效的标定类型");
   }
-
-  g_web_resp_type = 3;  // 新增TG标定响应类型
-  web_response_ready_set(); // 标记响应就绪
-
-  // 调试日志
-  xil_printf("[TG Calibration] %s\n", g_web_resp_buf);
-
-  // 6. 核心：返回通用响应URL（由fs_open_custom处理完整HTTP响应）
+  Cpu0RealtimeSnapshot snapshot;
+  if (!cpu0_realtime_snapshot_read(&snapshot) || snapshot.thickness_raw > UINT16_MAX)
+    return cgi_text_response("TG 采样不可用，请重试");
+  u16 value = (u16)snapshot.thickness_raw;
+  if (cpu0_write_param(index, value) != XST_SUCCESS)
+    return cgi_text_response("TG 标定 EEPROM 写入失败");
+  current_config.tg_zero = TGCalibrationZero;
+  current_config.tg_ceiling = TGCalibrationCeiling;
+  current_config.tg_floor = TGCalibrationFloor;
+  TGCalibrationCurrent = value;
+  snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
+           "%s标定成功！写入值: %u ×0.001um", label, (unsigned)value);
+  g_web_resp_type = 3;
+  web_response_ready_set();
   return "/web_resp.txt";
 }
 
 static const char *cgi_sensorcali(int idx, int n, char *pc[], char *pv[]) {
   (void)idx;
-  char *cal_type = NULL;
-
-  // 解析校准类型参数
-  for (int i = 0; i < n; i++) {
-    if (strcmp(pc[i], "type") == 0 && pv[i] != NULL) {
-      cal_type = pv[i];
-      break;
-    }
-  }
-
-  if (cal_type == NULL) {
-    snprintf(g_web_resp_buf, sizeof(g_web_resp_buf), "错误：未指定校准类型");
-  } else {
-    // 读取当前传感器电压值（使用ADC通道1）
-    sensor_config.realtime_voltage = g_adc_ch1_avg;
-    xil_printf("[Sensor Calibration] 读取到当前电压值: %d mV\n",
-               sensor_config.realtime_voltage);
-
-    // 零点校准
-    if (strcmp(cal_type, "zero") == 0) {
-      sensor_config.zero_voltage = sensor_config.realtime_voltage;
-      ZeroVoltage = sensor_config.realtime_voltage;
-      snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
-               "零点校准成功！写入值: %d mV", sensor_config.realtime_voltage);
-    } else {
-      snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
-               "错误：无效的校准类型 %s", cal_type);
-    }
-
-    SensorCalibrationCurrent = sensor_config.realtime_voltage;
-
-    int index = 0;
-    u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
-    memset(WriteBuffer, 0, sizeof(WriteBuffer)); // 清空缓冲区，防止脏数据
-
-    WriteBuffer[index++] = (u8)(0x101E >> 8);
-    WriteBuffer[index++] = (u8)(0x101E);
-
-    // 3. 写入标定值（低字节在前，高字节在后，和读取格式对齐，兼容int16_t）
-    WriteBuffer[index++] = (u8)((u16)SensorCalibrationCurrent & 0xFF);
-    WriteBuffer[index++] = (u8)((u16)SensorCalibrationCurrent >> 8);
-
-    int eeprom_status = EepromWriteData(WriteBuffer, index);
-    if (eeprom_status == XST_SUCCESS) {
-
-      usSRegHoldEEPROMBuf[15] = SensorCalibrationCurrent;
-      xil_printf(
-          "[Sensor Calibration] 标定值成功写入EEPROM地址 0x%04X（共%d字节）\n",
-          0x101B, index);
-    } else {
-      xil_printf("[Sensor Calibration] 标定值写入EEPROM失败！状态码：%d\n",
-                 eeprom_status);
-    }
-  }
-
-  g_web_resp_type = 7; // 7=传感器校准响应
+  const char *type = calibration_type(n, pc, pv);
+  if (!type || strcmp(type, "zero") != 0)
+    return cgi_text_response("错误：无效的校准类型");
+  u16 value;
+  if (!cpu0_front_zero_sample(&value))
+    return cgi_text_response("前检测采样不可用，请重试");
+  if (cpu0_write_param(PARAM_ZERO_VOLTAGE, value) != XST_SUCCESS)
+    return cgi_text_response("前检测零点 EEPROM 写入失败");
+  sensor_config.zero_voltage = sensor_config.realtime_voltage = value;
+  SensorCalibrationCurrent = value;
+  snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
+           "零点校准成功！写入值: %u mV", (unsigned)value);
+  g_web_resp_type = 7;
   web_response_ready_set();
-
-  xil_printf("[Sensor Calibration] %s\n", g_web_resp_buf);
   return "/web_resp.txt";
 }
 
@@ -869,6 +754,40 @@ static const char *cgi_getip(int idx, int n, char *pc[], char *pv[]) {
   return "/web_resp.txt";
 }
 
+static void refresh_evenness_config(void) {
+  current_config.total_draft_ratio = TotalDraftMultiple / 100.0f;
+  current_config.back_draft_ratio = RearDraft / 100.0f;
+  current_config.dead_zone = DeadZoneLength;
+  current_config.magnification_ratio = MagnificationRatio;
+  current_config.d_ratio_range = DValue;
+  current_config.speed_ref_type = SpeedRefType;
+  current_config.servo_speed_ratio = ServoSpeedRatio / 100.0f;
+  current_config.working_mode = WorkingMode;
+  current_config.calibration_length = CalibrationLength;
+  weight_config.sample_length = SampleLength;
+
+  current_config.tg_zero = TGCalibrationZero;
+  current_config.tg_ceiling = TGCalibrationCeiling;
+  current_config.tg_floor = TGCalibrationFloor;
+
+  sensor_config.zero_voltage = ZeroVoltage;
+
+  t1_config.gear = T1Gear;
+  t1_config.reduction_ratio =
+      T1ReductionRatio / 100.0f;            // 0.01 精度还原为 float
+  t1_config.diameter = T1Diameter / 100.0f; // 0.01 mm 精度还原为 float
+  t2_config.gear = T2Gear;
+  t2_config.reduction_ratio = T2ReductionRatio / 100.0f;
+  t2_config.diameter = T2Diameter / 100.0f;
+  t3_config.gear = T3Gear;
+  t3_config.reduction_ratio = T3ReductionRatio / 100.0f;
+  t3_config.diameter = T3Diameter / 100.0f;
+  main_servo_config.reduction_ratio = MainServoReductionRatio / 100.0f;
+  main_servo_config.diameter = MainServoDiameter / 100.0f;
+  evenness_servo_config.reduction_ratio = EvennessServoReductionRatio / 100.0f;
+  evenness_servo_config.diameter = EvennessServoDiameter / 100.0f;
+}
+
 static const char *cgi_getevenness(int idx, int n, char *pc[], char *pv[]) {
   (void)idx;
   (void)n;
@@ -942,37 +861,7 @@ static const char *cgi_getevenness(int idx, int n, char *pc[], char *pv[]) {
   // xil_printf("[CGI] getevenness HTTP response:\n%s\n", buf);
   // return buf;
 
-  current_config.total_draft_ratio = TotalDraftMultiple / 100.0f;
-  current_config.back_draft_ratio = RearDraft / 100.0f;
-  current_config.dead_zone = DeadZoneLength;
-  current_config.magnification_ratio = MagnificationRatio;
-  current_config.d_ratio_range = DValue;
-  current_config.speed_ref_type = SpeedRefType;
-  current_config.servo_speed_ratio = ServoSpeedRatio / 100.0f;
-  current_config.working_mode = WorkingMode;
-  current_config.calibration_length = CalibrationLength;
-  weight_config.sample_length = SampleLength;
-
-  current_config.tg_zero = TGCalibrationZero;
-  current_config.tg_ceiling = TGCalibrationCeiling;
-  current_config.tg_floor = TGCalibrationFloor;
-
-  sensor_config.zero_voltage = ZeroVoltage;
-
-  t1_config.gear = T1Gear;
-  t1_config.reduction_ratio =
-      T1ReductionRatio / 100.0f;            // 0.01 精度还原为 float
-  t1_config.diameter = T1Diameter / 100.0f; // 0.01 mm 精度还原为 float
-  t2_config.gear = T2Gear;
-  t2_config.reduction_ratio = T2ReductionRatio / 100.0f;
-  t2_config.diameter = T2Diameter / 100.0f;
-  t3_config.gear = T3Gear;
-  t3_config.reduction_ratio = T3ReductionRatio / 100.0f;
-  t3_config.diameter = T3Diameter / 100.0f;
-  main_servo_config.reduction_ratio = MainServoReductionRatio / 100.0f;
-  main_servo_config.diameter = MainServoDiameter / 100.0f;
-  evenness_servo_config.reduction_ratio = EvennessServoReductionRatio / 100.0f;
-  evenness_servo_config.diameter = EvennessServoDiameter / 100.0f;
+  refresh_evenness_config();
 
   snprintf(
       g_web_resp_buf, sizeof(g_web_resp_buf),
@@ -1048,248 +937,49 @@ static const char *cgi_getevenness(int idx, int n, char *pc[], char *pv[]) {
 static const char *cgi_setevenness(int idx, int n, char *pc[], char *pv[]) {
   (void)idx;
 
-  EvennessConfig new_config = current_config;
-  int update_count = 0;
-
-  /* 解析表单参数 */
-  for (int i = 0; i < n; i++) {
-    if (strcmp(pc[i], "total_draft_ratio") == 0 && pv[i] != NULL) {
-      float value = atof(pv[i]);
-      if (value >= 1.0f && value <= 10.0f) {
-        new_config.total_draft_ratio = value;
-        update_count++;
-      }
-    } else if (strcmp(pc[i], "back_draft_ratio") == 0 && pv[i] != NULL) {
-      float value = atof(pv[i]);
-      if (value >= 1.0f && value <= 10.0f) {
-        new_config.back_draft_ratio = value;
-        update_count++;
-      }
-    } else if (strcmp(pc[i], "dead_zone") == 0 && pv[i] != NULL) {
-      int value = atoi(pv[i]);
-      if (value >= 600 && value <= 1500) {
-        new_config.dead_zone = value;
-        update_count++;
-      }
-    } else if (strcmp(pc[i], "magnification_ratio") == 0 && pv[i] != NULL) {
-      int value = atoi(pv[i]);
-      if (value >= 80 && value <= 120) {
-        new_config.magnification_ratio = value;
-        update_count++;
-      }
-    } else if (strcmp(pc[i], "d_ratio_range") == 0 && pv[i] != NULL) {
-      int value = atoi(pv[i]);
-      if (value >= 0 && value <= 50) {
-        new_config.d_ratio_range = value;
-        update_count++;
-      }
-    } else if (strcmp(pc[i], "speed_ref_type") == 0 && pv[i] != NULL) {
-      int value = atoi(pv[i]);
-      if (value == 0 || value == 1) {
-        new_config.speed_ref_type = value;
-        update_count++;
-      }
-    } else if (strcmp(pc[i], "servo_speed_ratio") == 0 && pv[i] != NULL) {
-      float value = atof(pv[i]);
-      if (value >= 0.1f && value <= 10.0f) {
-        new_config.servo_speed_ratio = value;
-        update_count++;
-      }
-    } else if (strcmp(pc[i], "rated_speed") == 0 && pv[i] != NULL) {
-      int value = atoi(pv[i]);
-      if (value > 0 && value <= 2000) {
-        RatedSpeed = (u16)value;
-        usSRegHoldEEPROMBuf[12] = RatedSpeed;
-        update_count++;
-      }
-    } else if (strcmp(pc[i], "creep_speed") == 0 && pv[i] != NULL) {
-      int value = atoi(pv[i]);
-      if (value > 0 && value <= 2000) {
-        CreepSpeed = (u16)value;
-        usSRegHoldEEPROMBuf[13] = CreepSpeed;
-        update_count++;
-      }
-    } else if (strcmp(pc[i], "inching_speed") == 0 && pv[i] != NULL) {
-      int value = atoi(pv[i]);
-      if (value > 0 && value <= 2000) {
-        InchingSpeed = (u16)value;
-        usSRegHoldEEPROMBuf[14] = InchingSpeed;
-        update_count++;
-      }
-      // } else if (strcmp(pc[i], "rated_speed_calibration") == 0 && pv[i] !=
-      // NULL) {
-      //   float value = atof(pv[i]);
-      //   if (value >= 0.1f && value <= 2.0f) {
-      //     new_config.rated_speed_calibration = value;
-      //     update_count++;
-      //   }
-      // } else if (strcmp(pc[i], "creep_speed_calibration") == 0 && pv[i] !=
-      // NULL) {
-      //   float value = atof(pv[i]);
-      //   if (value >= 0.1f && value <= 2.0f) {
-      //     new_config.creep_speed_calibration = value;
-      //     update_count++;
-      //   }
-      // } else if (strcmp(pc[i], "inching_speed_calibration") == 0 &&
-      //            pv[i] != NULL) {
-      //   float value = atof(pv[i]);
-      //   if (value >= 0.1f && value <= 2.0f) {
-      //     new_config.inching_speed_calibration = value;
-      //     update_count++;
-      //   }
-    } else if (strcmp(pc[i], "calibration_length") == 0 && pv[i] != NULL) {
-      int value = atoi(pv[i]);
-      if (value == 100 || value == 200) {
-        new_config.calibration_length = value;
-        update_count++;
-      }
-    } else if (strcmp(pc[i], "working_mode") == 0 && pv[i] != NULL) {
-      int value = atoi(pv[i]);
-      if (value >= 0 && value <= 4) {
-        new_config.working_mode = value;
-        update_count++;
-      }
-    } else if (strcmp(pc[i], "weight_sample_length") == 0 && pv[i] != NULL) {
-      int value = atoi(pv[i]);
-      if (value >= 10 && value <= 200) {
-        weight_config.sample_length = value;
-        update_count++;
-      }
+  /* Index 2..14 only. A gap in an EEPROM payload would write zeroes. */
+  u16 values[] = {RearDraft, TotalDraftMultiple, DeadZoneLength, MagnificationRatio,
+                  DValue, SpeedRefType, ServoSpeedRatio, WorkingMode, CalibrationLength,
+                  SampleLength, RatedSpeed, CreepSpeed, InchingSpeed};
+  static const struct {
+    const char *key;
+    float min, max;
+    unsigned scale;
+  } fields[] = {
+    {"back_draft_ratio", 1, 10, 100}, {"total_draft_ratio", 1, 10, 100},
+    {"dead_zone", 600, 1500, 1}, {"magnification_ratio", 80, 120, 1},
+    {"d_ratio_range", 0, 50, 1}, {"speed_ref_type", 0, 1, 1},
+    {"servo_speed_ratio", 0.1f, 10, 100}, {"working_mode", 0, 4, 1},
+    {"calibration_length", 100, 200, 1}, {"weight_sample_length", 10, 200, 1},
+    {"rated_speed", 1, 2000, 1}, {"creep_speed", 1, 2000, 1},
+    {"inching_speed", 1, 2000, 1}
+  };
+  _Static_assert(sizeof(fields)/sizeof(fields[0]) == sizeof(values)/sizeof(values[0]),
+                 "Evenness parameter mapping");
+  unsigned count = 0;
+  for (int i = 0; i < n; ++i) {
+    for (unsigned k = 0; k < sizeof(fields)/sizeof(fields[0]); ++k) {
+      if (strcmp(pc[i], fields[k].key) != 0) continue;
+      if (!pv[i] || !pv[i][0]) break;
+      char *end;
+      float v = strtof(pv[i], &end);
+      if (end == pv[i] || *end || !(v >= fields[k].min && v <= fields[k].max) ||
+          (fields[k].scale == 1 && v != (u16)v) ||
+          (k == 8 && v != 100 && v != 200))
+        return cgi_text_response("Invalid evenness parameter");
+      values[k] = (u16)(v * fields[k].scale + 0.5f);
+      ++count;
+      break;
     }
-    // } else if (strcmp(pc[i], "tg_zero") == 0 && pv[i] != NULL) {
-    //   int value = atoi(pv[i]);
-    //   if (value >= -10000 && value <= 10000) {
-    //     new_config.tg_zero = value;
-    //     TGCalibrationZero = value;
-    //     update_count++;
-    //   }
-    // } else if (strcmp(pc[i], "tg_ceiling") == 0 && pv[i] != NULL) {
-    //   int value = atoi(pv[i]);
-    //   if (value >= -10000 && value <= 10000) {
-    //     new_config.tg_ceiling = value;
-    //     TGCalibrationCeiling = value;
-    //     update_count++;
-    //   }
-    // } else if (strcmp(pc[i], "tg_floor") == 0 && pv[i] != NULL) {
-    //   int value = atoi(pv[i]);
-    //   if (value >= -10000 && value <= 10000) {
-    //     new_config.tg_floor = value;
-    //     TGCalibrationFloor = value;
-    //     update_count++;
-    //   }
-    // }
   }
-
-  if (update_count > 0) {
-    current_config = new_config;
-    xil_printf("[Web] Evenness configuration updated:\n");
-    xil_printf("  Total Draft Ratio: %.2f\n", current_config.total_draft_ratio);
-    xil_printf("  Back Draft Ratio: %.2f\n", current_config.back_draft_ratio);
-    xil_printf("  Dead Zone: %d mm\n", current_config.dead_zone);
-    xil_printf("  Magnification Ratio: %d \n",
-               current_config.magnification_ratio);
-    xil_printf("  D Ratio Range: %d \n", current_config.d_ratio_range);
-    xil_printf("  Speed Ref Type: %d (0=罗拉,1=伺服)\n",
-               current_config.speed_ref_type);
-    xil_printf("  Servo Speed Ratio: %.3f\n", current_config.servo_speed_ratio);
-    xil_printf("  Calibration Length: %d m\n",
-               current_config.calibration_length);
-    xil_printf("  Working Mode: %d\n", current_config.working_mode);
-    xil_printf("  Weight Sample Length: %d m\n", weight_config.sample_length);
-
-    RearDraft = (u16)(current_config.back_draft_ratio * 100.0f);
-    TotalDraftMultiple = (u16)(current_config.total_draft_ratio * 100.0f);
-    DeadZoneLength = (u16)current_config.dead_zone;
-    MagnificationRatio = (u16)current_config.magnification_ratio; // 直接赋值
-    DValue = (u16)current_config.d_ratio_range;
-    SpeedRefType = (u16)current_config.speed_ref_type; // 直接赋值
-    ServoSpeedRatio =
-        (u16)(current_config.servo_speed_ratio * 100.0f); // float×100→u16
-    WorkingMode = (u16)current_config.working_mode;       // 直接赋值
-    CalibrationLength = (u16)current_config.calibration_length; // 直接赋值
-    SampleLength = (u16)weight_config.sample_length;            // 直接赋值
-    int modbus_eeprom_index = 2;
-    usSRegHoldEEPROMBuf[modbus_eeprom_index++] = RearDraft;
-    usSRegHoldEEPROMBuf[modbus_eeprom_index++] = TotalDraftMultiple;
-    usSRegHoldEEPROMBuf[modbus_eeprom_index++] = DeadZoneLength;
-    usSRegHoldEEPROMBuf[modbus_eeprom_index++] = MagnificationRatio;
-    usSRegHoldEEPROMBuf[modbus_eeprom_index++] = DValue;
-    usSRegHoldEEPROMBuf[modbus_eeprom_index++] = SpeedRefType;
-    usSRegHoldEEPROMBuf[modbus_eeprom_index++] = ServoSpeedRatio;
-    usSRegHoldEEPROMBuf[modbus_eeprom_index++] = WorkingMode;
-    usSRegHoldEEPROMBuf[modbus_eeprom_index++] = CalibrationLength;
-    usSRegHoldEEPROMBuf[modbus_eeprom_index++] = SampleLength;
-    int index = 0;
-    u16 initialAddress = 0x1000; // 牵伸倍数存储的起始地址（与原有代码一致）
-    u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
-    memset(WriteBuffer, 0, sizeof(WriteBuffer)); // 清空写入缓冲区，防止脏数据
-
-    // 1. 写入 EEPROM 目标地址（高位在前，低位在后）
-    WriteBuffer[index++] = (u8)(initialAddress >> 8);
-    WriteBuffer[index++] = (u8)(initialAddress);
-
-    // 2. 跳过 StateQuantity、Reserve（对应原有 ptr[0]、ptr[1]，共 4 字节）
-    // 若需要同步更新这两个值，可补充写入，此处保持原有逻辑跳过
-    index += 4;
-
-    // 3. 写入 RearDraft（低字节在前，高字节在后，与原有写入格式一致）
-    WriteBuffer[index++] = (u8)(RearDraft & 0xFF);
-    WriteBuffer[index++] = (u8)(RearDraft >> 8);
-
-    // 4. 写入 TotalDraftMultiple（低字节在前，高字节在后）
-    WriteBuffer[index++] = (u8)(TotalDraftMultiple & 0xFF);
-    WriteBuffer[index++] = (u8)(TotalDraftMultiple >> 8);
-    WriteBuffer[index++] = (u8)(DeadZoneLength & 0xFF);
-    WriteBuffer[index++] = (u8)(DeadZoneLength >> 8);
-    WriteBuffer[index++] = (u8)(MagnificationRatio & 0xFF);
-    WriteBuffer[index++] = (u8)(MagnificationRatio >> 8);
-    WriteBuffer[index++] = (u8)(DValue & 0xFF);
-    WriteBuffer[index++] = (u8)(DValue >> 8);
-    WriteBuffer[index++] = (u8)(SpeedRefType & 0xFF);
-    WriteBuffer[index++] = (u8)(SpeedRefType >> 8);
-    WriteBuffer[index++] = (u8)(ServoSpeedRatio & 0xFF);
-    WriteBuffer[index++] = (u8)(ServoSpeedRatio >> 8);
-    WriteBuffer[index++] = (u8)(WorkingMode & 0xFF);
-    WriteBuffer[index++] = (u8)(WorkingMode >> 8);
-    WriteBuffer[index++] = (u8)(CalibrationLength & 0xFF);
-    WriteBuffer[index++] = (u8)(CalibrationLength >> 8);
-    WriteBuffer[index++] = (u8)(SampleLength & 0xFF);
-    WriteBuffer[index++] = (u8)(SampleLength >> 8);
-    WriteBuffer[index++] = (u8)(RatedSpeed & 0xFF);
-    WriteBuffer[index++] = (u8)(RatedSpeed >> 8);
-    WriteBuffer[index++] = (u8)(CreepSpeed & 0xFF);
-    WriteBuffer[index++] = (u8)(CreepSpeed >> 8);
-    WriteBuffer[index++] = (u8)(InchingSpeed & 0xFF);
-    WriteBuffer[index++] = (u8)(InchingSpeed >> 8);
-
-    // 5. 调用 EEPROM
-    // 写函数，完成写入（仅写入必要的牵伸倍数数据，无需重写整个页）
-    int EepromStatus = EepromWriteData(WriteBuffer, index);
-    if (EepromStatus == XST_SUCCESS) {
-      xil_printf("[Web] 牵伸倍数数据成功写入 EEPROM 地址 0x%04X\n",
-                 initialAddress);
-    } else {
-      xil_printf("[Web] 牵伸倍数数据写入 EEPROM 失败！状态码：%d\n",
-                 EepromStatus);
-      // 写入失败不影响配置更新，仅打印日志提示
-    }
-
-    // 写入全局响应缓冲区，替代原有静态局部缓冲区response
-    snprintf(
-        g_web_resp_buf, sizeof(g_web_resp_buf),
-        "Evenness configuration updated successfully (%d parameters changed)",
-        update_count);
-  } else {
-    // 写入全局响应缓冲区
-    snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
-             "No valid parameters to update");
-  }
-
-  /* 设置响应标记（与其他CGI函数保持一致，自定义响应类型8=匀整参数设置响应） */
+  if (!count) return cgi_text_response("No valid parameters to update");
+  if (cpu0_write_params(2U, values, sizeof(values)/sizeof(values[0])) != XST_SUCCESS)
+    return cgi_text_response("Evenness configuration EEPROM write failed");
+  refresh_evenness_config();
+  snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
+           "Evenness configuration updated successfully (%u parameters changed)", count);
   g_web_resp_type = 8;
   web_response_ready_set();
-
-  /* 核心：返回通用响应路径，由fs_open_custom处理完整HTTP响应 */
   return "/web_resp.txt";
 }
 
@@ -1626,39 +1316,10 @@ static const char *cgi_setquality(int idx, int n, char *pc[], char *pv[]) {
       new_config.tp2_monitor_switch,
       new_config.tp2_stop_limit,
   };
-  uint16_t *const targets[] = {
-      &TGMonitorSwitch,
-      &TGMinDistance,
-      &TGMaxDistance,
-      &TGMinSpeed,
-      &TotalMonitorSwitch,
-      &ASMonitorSwitch,
-      &ASStopLimit,
-      &ASStopLength,
-      &CVMonitorSwitch,
-      &CVStopLimit,
-      &CVStopLength,
-      &TP1CountLimit,
-      &TP2MonitorSwitch,
-      &TP2StopLimit,
-  };
-  _Static_assert(sizeof(values) <= PAGE_SIZE, "Quality parameters fit one EEPROM page");
-  _Static_assert(sizeof(values) / sizeof(values[0]) == sizeof(targets) / sizeof(targets[0]),
-                 "Quality EEPROM and live mappings agree");
-  u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
-  WriteBuffer[0] = 0x10;
-  WriteBuffer[1] = 0x60;
-  for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
-    WriteBuffer[2U + i * 2U] = (u8)values[i];
-    WriteBuffer[3U + i * 2U] = (u8)(values[i] >> 8);
-  }
-  if (EepromWriteData(WriteBuffer, 2U + sizeof(values)) != XST_SUCCESS)
+  _Static_assert(sizeof(values) == 14U * sizeof(u16), "Quality EEPROM mapping");
+  if (cpu0_write_params(48U, values, 14U) != XST_SUCCESS)
     return cgi_text_response("Quality configuration EEPROM write failed");
 
-  for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
-    *targets[i] = values[i];
-    usSRegHoldEEPROMBuf[48U + i] = values[i];
-  }
   quality_config = new_config;
   snprintf(response, sizeof(response),
            "Quality configuration updated successfully (%d parameters changed)", update_count);
@@ -1668,227 +1329,34 @@ static const char *cgi_setquality(int idx, int n, char *pc[], char *pv[]) {
 static const char *cgi_setspeed(int idx, int n, char *pc[], char *pv[]) {
   (void)idx; // 屏蔽未使用参数警告
 
-  char *speed_type = NULL;
-  u16 gear = 0;
-  float reduction_ratio = 0.0f;
-  float diameter = 0.0f;
-
-  // 新增：EEPROM 写入相关变量（参考 cgi_tgcali 风格）
-  int need_write_eeprom = 0;
-  u16 eeprom_addr = 0x00; // 对应配置的 EEPROM 起始地址
-  int modbus_base_index = 0; // Modbus 缓冲区基础索引（每个配置的参数连续存放）
-  u16 u16_reduction_ratio = 0; // 放大后的减速比（u16 类型）
-  u16 u16_diameter = 0;        // 放大后的直径（u16 类型）
-  int is_servo_type = 0;
-
-  // 1. 解析参数
-  for (int i = 0; i < n; i++) {
-    if (strcmp(pc[i], "speed_config_type") == 0 && pv[i] != NULL) {
-      speed_type = pv[i];
-    } else if (strcmp(pc[i], "gear") == 0 && pv[i] != NULL) {
-      gear = atoi(pv[i]);
-    } else if (strcmp(pc[i], "reduction_ratio") == 0 && pv[i] != NULL) {
-      reduction_ratio = atof(pv[i]);
-    } else if (strcmp(pc[i], "diameter") == 0 && pv[i] != NULL) {
-      diameter = atof(pv[i]);
-    }
+  const char *type = NULL;
+  long gear = 0;
+  float ratio = 0, diameter = 0;
+  for (int i = 0; i < n; ++i) {
+    if (!pv[i]) continue;
+    if (strcmp(pc[i], "speed_config_type") == 0) type = pv[i];
+    else if (strcmp(pc[i], "gear") == 0) gear = strtol(pv[i], NULL, 10);
+    else if (strcmp(pc[i], "reduction_ratio") == 0) ratio = atof(pv[i]);
+    else if (strcmp(pc[i], "diameter") == 0) diameter = atof(pv[i]);
   }
-
-  // 2. 验证参数（分两种情况：有齿轮项(T1/T2/T3)、无齿轮项(主伺服/匀整伺服)）
-  if (!speed_type) {
-    snprintf(g_web_resp_buf, sizeof(g_web_resp_buf), "参数错误：缺少配置类型");
-  } else {
-    // 判断是否是伺服类型（无齿轮）
-    is_servo_type = (strcmp(speed_type, "main_servo") == 0 ||
-                     strcmp(speed_type, "evenness_servo") == 0);
-    if (is_servo_type) {
-      // 伺服类型：仅验证减速比和直径
-      if (reduction_ratio <= 0 || diameter <= 0) {
-        snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
-                 "参数错误：主伺服/匀整伺服减速比和直径必须大于0");
-      } else {
-        // 3. 放大 float 类型参数（100倍转为 u16，和 Modbus 变量定义一致）
-        u16_reduction_ratio = (u16)(reduction_ratio * 100.0f);
-        u16_diameter = (u16)(diameter * 100.0f);
-
-        // 4. 更新伺服配置
-        if (strcmp(speed_type, "main_servo") == 0) {
-          main_servo_config.reduction_ratio = reduction_ratio;
-          main_servo_config.diameter = diameter;
-
-          // 【关键新增1：同步更新外部 u16 变量】
-          MainServoReductionRatio = u16_reduction_ratio;
-          MainServoDiameter = u16_diameter;
-
-          // 配置 EEPROM 地址和 Modbus 基础索引（参考之前 ptr 映射：MainServo 从
-          // index 9 开始）
-          eeprom_addr =
-              0x1020 +
-              18; // 对应 0x1020 地址偏移（可根据你的实际 EEPROM 规划修改）
-          modbus_base_index = 25;
-          snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
-                   "主伺服转速配置更新成功");
-          xil_printf(
-              "[Web] Main Servo Speed Config: ratio=%.2f, diameter=%.1f\n",
-              reduction_ratio, diameter);
-        } else if (strcmp(speed_type, "evenness_servo") == 0) {
-          evenness_servo_config.reduction_ratio = reduction_ratio;
-          evenness_servo_config.diameter = diameter;
-
-          // 【关键新增2：同步更新外部 u16 变量】
-          EvennessServoReductionRatio = u16_reduction_ratio;
-          EvennessServoDiameter = u16_diameter;
-
-          // 配置 EEPROM 地址和 Modbus 基础索引（EvennessServo 从 index 11
-          // 开始）
-          eeprom_addr =
-              0x1020 +
-              22; // 对应 0x1020 地址偏移（可根据你的实际 EEPROM 规划修改）
-          modbus_base_index = 27;
-          snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
-                   "匀整伺服转速配置更新成功");
-          xil_printf(
-              "[Web] Evenness Servo Speed Config: ratio=%.2f, diameter=%.1f\n",
-              reduction_ratio, diameter);
-        }
-        // 标记需要写入 EEPROM
-        need_write_eeprom = 1;
-      }
-    } else {
-      // T1/T2/T3类型：验证所有参数（包含齿轮）
-      if (gear == 0 || reduction_ratio <= 0 || diameter <= 0) {
-        snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
-                 "参数错误：请检查输入值（齿轮、减速比、直径必须大于0）");
-      } else {
-        // 3. 放大 float 类型参数（100倍转为 u16，和 Modbus 变量定义一致）
-        u16_reduction_ratio = (u16)(reduction_ratio * 100.0f);
-        u16_diameter = (u16)(diameter * 100.0f);
-
-        // 4. 更新T1/T2/T3配置
-        if (strcmp(speed_type, "t1") == 0) {
-          t1_config.gear = gear;
-          t1_config.reduction_ratio = reduction_ratio;
-          t1_config.diameter = diameter;
-
-          // 【关键新增3：同步更新外部 u16 变量】
-          T1Gear = gear;
-          T1ReductionRatio = u16_reduction_ratio;
-          T1Diameter = u16_diameter;
-
-          // 配置 EEPROM 地址和 Modbus 基础索引（T1 从 index 0 开始）
-          eeprom_addr =
-              0x1020; // 对应之前的 0x1020 读取地址（可根据实际规划修改）
-          modbus_base_index = 16;
-          snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
-                   "T1转速配置更新成功");
-          xil_printf(
-              "[Web] T1 Speed Config: gear=%d, ratio=%.2f, diameter=%.1f\n",
-              gear, reduction_ratio, diameter);
-        } else if (strcmp(speed_type, "t2") == 0) {
-          t2_config.gear = gear;
-          t2_config.reduction_ratio = reduction_ratio;
-          t2_config.diameter = diameter;
-
-          // 【关键新增4：同步更新外部 u16 变量】
-          T2Gear = gear;
-          T2ReductionRatio = u16_reduction_ratio;
-          T2Diameter = u16_diameter;
-
-          // 配置 EEPROM 地址和 Modbus 基础索引（T2 从 index 3 开始）
-          eeprom_addr = 0x1020 + 6; // 每个 u16 占 2 字节，3个参数占 6 字节
-          modbus_base_index = 19;
-          snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
-                   "T2转速配置更新成功");
-          xil_printf(
-              "[Web] T2 Speed Config: gear=%d, ratio=%.2f, diameter=%.1f\n",
-              gear, reduction_ratio, diameter);
-        } else if (strcmp(speed_type, "t3") == 0) {
-          t3_config.gear = gear;
-          t3_config.reduction_ratio = reduction_ratio;
-          t3_config.diameter = diameter;
-
-          // 【关键新增5：同步更新外部 u16 变量】
-          T3Gear = gear;
-          T3ReductionRatio = u16_reduction_ratio;
-          T3Diameter = u16_diameter;
-
-          // 配置 EEPROM 地址和 Modbus 基础索引（T3 从 index 6 开始）
-          eeprom_addr = 0x1020 + 12; // 3个参数×2字节=6字节，偏移 12 字节
-          modbus_base_index = 22;
-          snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
-                   "T3转速配置更新成功");
-          xil_printf(
-              "[Web] T3 Speed Config: gear=%d, ratio=%.2f, diameter=%.1f\n",
-              gear, reduction_ratio, diameter);
-        } else {
-          snprintf(g_web_resp_buf, sizeof(g_web_resp_buf), "无效的配置类型");
-          need_write_eeprom = 0;
-          // 跳出，不执行后续 EEPROM 写入
-          goto RESPONSE_MARK;
-        }
-        // 标记需要写入 EEPROM
-        need_write_eeprom = 1;
-      }
-    }
-  }
-
-  // 5. 参考 cgi_tgcali 实现 EEPROM 写入逻辑（仅参数验证通过时执行）
-  if (need_write_eeprom) {
-    int index = 0;
-    u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
-    memset(WriteBuffer, 0, sizeof(WriteBuffer)); // 清空缓冲区，防止脏数据
-
-    // 5.1 拼接 EEPROM 目标地址（高字节在前，低字节在后，参考 cgi_tgcali）
-    WriteBuffer[index++] = (u8)(eeprom_addr >> 8);
-    WriteBuffer[index++] = (u8)(eeprom_addr);
-
-    // 5.2 写入配置参数（按：齿轮→减速比→直径
-    // 顺序，伺服类型无齿轮，跳过齿轮写入）
-    if (!is_servo_type) {
-      // T1/T2/T3 类型：写入齿轮数（u8 转 u16，直接拆分字节）
-      WriteBuffer[index++] = (u8)(gear & 0xFF);
-      WriteBuffer[index++] = (u8)(gear >> 8);
-      // 同步更新 Modbus 缓冲区（齿轮对应 base_index + 0）
-      usSRegHoldEEPROMBuf[modbus_base_index + 0] = (u16)gear;
-    }
-
-    // 写入放大后的减速比（所有类型都有，u16 拆分字节）
-    WriteBuffer[index++] = (u8)(u16_reduction_ratio & 0xFF);
-    WriteBuffer[index++] = (u8)(u16_reduction_ratio >> 8);
-    // 写入放大后的直径（所有类型都有，u16 拆分字节）
-    WriteBuffer[index++] = (u8)(u16_diameter & 0xFF);
-    WriteBuffer[index++] = (u8)(u16_diameter >> 8);
-
-    // 5.3 同步更新 Modbus 缓冲区（对应连续索引）
-    int ratio_modbus_index =
-        is_servo_type ? modbus_base_index + 0 : modbus_base_index + 1;
-    int diameter_modbus_index =
-        is_servo_type ? modbus_base_index + 1 : modbus_base_index + 2;
-    usSRegHoldEEPROMBuf[ratio_modbus_index] = u16_reduction_ratio;
-    usSRegHoldEEPROMBuf[diameter_modbus_index] = u16_diameter;
-
-    // 5.4 调用 EepromWriteData 写入 EEPROM
-    int eeprom_status = EepromWriteData(WriteBuffer, index);
-    if (eeprom_status == XST_SUCCESS) {
-      xil_printf("[Web] 转速配置成功写入EEPROM地址 0x%04X（共%d字节）\n",
-                 eeprom_addr, index);
-    } else {
-      xil_printf("[Web] 转速配置写入EEPROM失败！状态码：%d\n", eeprom_status);
-      // 写入失败，更新响应信息（保留原有成功提示，补充失败备注）
-      // char temp_buf[sizeof(g_web_resp_buf)];
-      // strncpy(temp_buf, g_web_resp_buf, sizeof(temp_buf) - 1);
-      // snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
-      // "%s（EEPROM写入失败）", temp_buf);
-    }
-  }
-
-RESPONSE_MARK: // 响应标记跳转标签（避免冗余代码）
-  // 6. 设置响应标记（新增响应类型9=转速配置响应，与其他类型不冲突）
-  g_web_resp_type = 9;
-  web_response_ready_set();
-
-  // 7. 核心：返回通用CGI响应路径，由fs_open_custom处理完整HTTP响应
-  return "/web_resp.txt";
+  if (!type) return cgi_text_response("缺少配置类型");
+  unsigned first;
+  if (strcmp(type, "t1") == 0) first = 16U;
+  else if (strcmp(type, "t2") == 0) first = 19U;
+  else if (strcmp(type, "t3") == 0) first = 22U;
+  else if (strcmp(type, "main_servo") == 0) first = 25U;
+  else if (strcmp(type, "evenness_servo") == 0) first = 27U;
+  else return cgi_text_response("无效的配置类型");
+  unsigned servo = first >= 25U;
+  if ((!servo && (gear <= 0 || gear > UINT16_MAX)) ||
+      !(ratio >= 0.01f && ratio <= 655.35f && diameter >= 0.01f && diameter <= 655.35f))
+    return cgi_text_response("齿轮、减速比或直径无效");
+  u16 values[] = {(u16)gear, (u16)(ratio * 100.0f + 0.5f),
+                  (u16)(diameter * 100.0f + 0.5f)};
+  if (cpu0_write_params(first, values + servo, 3U - servo) != XST_SUCCESS)
+    return cgi_text_response("转速配置 EEPROM 写入失败");
+  refresh_evenness_config();
+  return cgi_text_response("转速配置更新成功");
 }
 
 static void vWeightCalibrationTask(void *pvParameters) {
@@ -2038,10 +1506,14 @@ static const char *cgi_weightcal_start(int idx, int n, char *pc[], char *pv[]) {
 
   // 2. 更新采样长度（从前端传入，这里简化：读取全局配置）
   g_weight_cal_task.sample_length = SampleLength;
-  g_weight_cal_task.status = WEIGHT_CAL_STATUS_RUNNING;
-  g_weight_cal_task.progress = 0;
-  g_weight_cal_task.current_run_length = 0;
-  start_weight_calibration(g_weight_cal_task.sample_length);
+  if (!start_weight_calibration(g_weight_cal_task.sample_length)) {
+    xSemaphoreGive(xWeightCalMutex);
+    snprintf(g_web_resp_buf, sizeof(g_web_resp_buf),
+             "{\"status\":\"error\",\"message\":\"Calibration busy or speed unavailable, retry\"}");
+    g_web_resp_type = 6;
+    web_response_ready_set();
+    return "/web_resp.txt";
+  }
   WeightCalStatus_t start_status = get_weight_calibration_status();
   xSemaphoreGive(xWeightCalMutex);
 
@@ -2076,12 +1548,14 @@ static const char *cgi_weightcal_status(int idx, int n, char *pc[],
 
   // 1. 锁定互斥锁，读取任务状态
   xSemaphoreTake(xWeightCalMutex, portMAX_DELAY);
-  WeightCalStatus_t status = get_weight_calibration_status();
+  WeightCalView view = cpu0_weight_cal_view();
+  WeightCalStatus_t status = view.status;
+  g_weight_cal_task.sample_length = view.sample_length;
   g_weight_cal_task.status = status >= WEIGHT_CAL_FAIL_ZERO
       ? WEIGHT_CAL_STATUS_FAILED : (int)status;
-  g_weight_cal_task.progress = g_weight_cal_progress;
-  g_weight_cal_task.current_run_length = g_weight_cal_distance_mm / 1000U;
-  g_weight_cal_task.nominal_voltage = FrontCalibration;
+  g_weight_cal_task.progress = view.progress;
+  g_weight_cal_task.current_run_length = view.distance_mm / 1000U;
+  g_weight_cal_task.nominal_voltage = view.voltage;
   const char *error = status == WEIGHT_CAL_FAIL_SAVE ? "Nominal voltage invalid or EEPROM write failed" :
       status == WEIGHT_CAL_FAIL_TIMEOUT ? "No calibration distance progress for 30 seconds" :
       status == WEIGHT_CAL_FAIL_ZERO ? "Primary speed is zero or sample length is invalid" : "";

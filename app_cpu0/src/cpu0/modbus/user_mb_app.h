@@ -56,8 +56,8 @@
 #define MB_REG_INCHING_SPEED_CAL_PROGRESS 0x20E
 
 #define MB_REG_WEIGHT_CAL_START    0x20F   // 写1启动，写0重置
-#define MB_REG_WEIGHT_CAL_STATUS   0x210   // 只读，表示是否正在运行（1=运行中）
-#define MB_REG_WEIGHT_CAL_PROGRESS   0x211   // 只读，高字节=状态码，低字节=进度(0~100)
+#define MB_REG_WEIGHT_CAL_STATUS   0x210   // RO: 0 idle, 1 running, 2 success, 3 zero speed/length, 4 timeout/save error
+#define MB_REG_WEIGHT_CAL_PROGRESS   0x211   // RO: 0..100 percent only; status is in register 528
 
 #define MB_REG_WEIGHT_MEASURED_OFFSET   0x212 
 #define MB_REG_WEIGHT_START_MEAS_OFFSET 0x213 

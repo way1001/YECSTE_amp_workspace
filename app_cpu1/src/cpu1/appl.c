@@ -901,6 +901,7 @@ void APPL_OutputMapping(UINT16 *pData) {
   memcpy(&PrimaryRoller0x7001.ActualVelocityS, &pData[3], sizeof(REAL32));
   g_cpu1_primary_velocity_p = PrimaryRoller0x7001.ActualVelocityP;
   g_cpu1_primary_velocity_s = PrimaryRoller0x7001.ActualVelocityS;
+  ++g_pdo_rx_sequence; /* Output mapping calls, not task iterations. */
 
   float ratio = 0.0f;
   if (PrimaryRoller0x7001.ActualVelocityS != 0.0f) {
@@ -998,18 +999,11 @@ void APPL_Application(void) {
     if (g_pPositionFIFO) {
 
       uint32_t now_us = getSystemTime_us();
-      uint32_t dt_us;
-      uint32_t elapsed_us = 0U;
-      if (first_time) {
-        dt_us = 1000; // 第一次运行，默认 1ms
-        first_time = 0;
-      } else {
-        elapsed_us = now_us - last_timestamp_us;
-        dt_us = elapsed_us;
-        if (dt_us < 500 || dt_us > 2500) {
-          dt_us = 1000; // 异常值则使用默认
-        }
-      }
+      /* Observe actual spacing without changing compensation or alarm timing. */
+      const uint32_t dt_us = 1000U;
+      uint32_t elapsed_us = first_time ? 0U : now_us - last_timestamp_us;
+      first_time = 0;
+      g_fifo_actual_dt_us = elapsed_us;
       last_timestamp_us = now_us;
 
       // 在 APPL_Application 的 ECAT 1ms 周期内添加以下代码

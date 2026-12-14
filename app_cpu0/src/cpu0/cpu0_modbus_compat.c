@@ -20,8 +20,25 @@ extern u16 *targetVariables[];
 extern USHORT usSRegHoldEEPROMBuf[S_REG_HOLDING_EEPROM_NREGS];
 extern u16 ZeroVoltage;
 static uint32_t g_last_quality_sample_sequence;
+/* Single writer: data bridge. Excludes unrelated Web/Modbus reads. */
+volatile uint32_t g_bridge_reads, g_bridge_read_fail, g_bridge_fail_peak;
 uint32_t g_cpu0_quality_alarm_bits;
 static TickType_t g_last_quality_frame_tick;
+static volatile TickType_t front_sample_tick;
+static volatile uint8_t front_sample_seen;
+
+/* Zero calibration also runs at standstill, independently of quality windows. */
+int cpu0_front_zero_sample(u16 *value)
+{
+    taskENTER_CRITICAL();
+    int sample = g_adc_ch1_avg;
+    int valid = front_sample_seen && sample >= 0 && sample <= UINT16_MAX &&
+                xTaskGetTickCount() - front_sample_tick < pdMS_TO_TICKS(100U);
+    taskEXIT_CRITICAL();
+    if (!valid) return 0;
+    *value = (u16)sample;
+    return 1;
+}
 typedef struct {
     uint32_t distance_um;
     uint32_t target_um;
@@ -62,6 +79,9 @@ static float g_full_cv_ema;
 /* CPU0-owned calibration accumulators. CPU1 only publishes the real-time sample. */
 static uint64_t g_cal_distance_mm;
 static TickType_t g_weight_cal_last_motion;
+static TickType_t weight_speed_tick;
+static uint32_t weight_speed;
+static int weight_speed_valid;
 volatile uint32_t g_weight_cal_distance_mm;
 static int64_t g_cal_sum;
 static uint32_t g_cal_count;
@@ -312,55 +332,77 @@ static uint32_t cpu0_process_rt_quality(const Cpu0Ch1RealtimeSnapshot *snapshot,
 
 int cpu0_save_calibration_value(uint16_t address, uint16_t *target, int32_t result)
 {
-    if (target == 0 || result <= 0 || result > UINT16_MAX) return 0;
-    uint16_t value = (uint16_t)result;
-    u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
-    WriteBuffer[0] = (u8)(address >> 8U);
-    WriteBuffer[1] = (u8)address;
-    WriteBuffer[2] = (u8)value;
-    WriteBuffer[3] = (u8)(value >> 8U);
-    if (EepromWriteData(WriteBuffer, 4U) != XST_SUCCESS) return 0;
-    usSRegHoldEEPROMBuf[(address - 0x1000U) / 2U] = value;
-    *target = value;
-    return 1;
+    if (!target || result <= 0 || result > UINT16_MAX ||
+        address < 0x1000U || (address & 1U)) return 0;
+    unsigned index = (address - 0x1000U) / 2U;
+    return index < CPU0_MODBUS_PARAM_COUNT && targetVariables[index] == target &&
+           cpu0_write_param(index, (u16)result) == XST_SUCCESS;
 }
 
-static int cpu0_save_speed_calibration(uint32_t request)
+enum { SAVE_SPEED = 1U, SAVE_WEIGHT = 2U };
+static TaskHandle_t save_task;
+static volatile uint32_t saving;
+
+static int save_speed_result(void)
 {
-    static const struct {
-        uint16_t speed_address;
-        uint16_t *speed;
-        uint16_t *voltage;
-    } stages[] = {
-        [CALIB_TYPE_RATED]   = {0x104CU, &BackRollerRatedSpeed,  &BackRollerRatedSpeedCal},
-        [CALIB_TYPE_HIGH]    = {0x104EU, &BackRollerHighSpeed,   &BackRollerHighSpeedCal},
-        [CALIB_TYPE_MEDIUM]  = {0x1050U, &BackRollerMediumSpeed, &BackRollerMediumSpeedCal},
-        [CALIB_TYPE_CREEP]   = {0x1052U, &BackRollerCreepSpeed,  &BackRollerCreepSpeedCal},
-        [CALIB_TYPE_INCHING] = {0x1054U, &BackRollerInchingSpeed,&BackRollerInchingSpeedCal},
-    };
     unsigned stage = (unsigned)g_calibration_type;
-    if (stage >= sizeof(stages) / sizeof(stages[0]) ||
+    if (stage > CALIB_TYPE_INCHING ||
         g_calibration_speed <= 0 || g_calibration_speed > UINT16_MAX ||
-        g_calibration_voltage <= 0 || g_calibration_voltage > UINT16_MAX ||
-        (stage == CALIB_TYPE_RATED &&
-         (g_calibration_result <= 0 || g_calibration_result > UINT16_MAX)))
+        g_calibration_voltage <= 0 || g_calibration_voltage > UINT16_MAX)
         return 0;
+    Cpu0ParamWrite fields[8] = {
+        {38U + stage, g_calibration_speed}, {43U + stage, g_calibration_voltage}
+    };
+    unsigned n = 2U;
+    if (stage == CALIB_TYPE_RATED) {
+        if (g_calibration_result <= 0 || g_calibration_result > UINT16_MAX) return 0;
+        fields[n++] = (Cpu0ParamWrite){29U, g_calibration_result};
+        fields[n++] = (Cpu0ParamWrite){36U, 1000U};
+        fields[n++] = (Cpu0ParamWrite){30U, 1000U};
+        fields[n++] = (Cpu0ParamWrite){31U, 1000U};
+        fields[n++] = (Cpu0ParamWrite){64U, 1000U};
+    }
+    fields[n++] = (Cpu0ParamWrite){0U, StateQuantity | 1U};
+    return cpu0_commit_calibration(fields, n) == XST_SUCCESS;
+}
 
-    uint16_t address = stages[stage].speed_address;
-    if (!cpu0_save_calibration_value(address, stages[stage].speed, g_calibration_speed) ||
-        !cpu0_save_calibration_value(address + 0x0AU, stages[stage].voltage, g_calibration_voltage))
-        return 0;
+/* One outstanding result per kind. RUNNING and saving pin its inputs until
+   the worker finishes. Notifications for different kinds may coalesce. */
+static void calibration_save_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        uint32_t bits;
+        if (xTaskNotifyWait(0U, UINT32_MAX, &bits, portMAX_DELAY) != pdTRUE) continue;
+        if (bits & SAVE_SPEED) {
+            int ok = save_speed_result();
+            taskENTER_CRITICAL();
+            g_calibration_status = ok ? CALIB_SUCCESS : CALIB_FAIL_SAVE;
+            if (ok) g_speed_cal_progress = 100;
+            saving &= ~SAVE_SPEED;
+            taskEXIT_CRITICAL();
+            if (!ok) xil_printf("[SpeedCal] EEPROM save failed\r\n");
+        }
+        if (bits & SAVE_WEIGHT) {
+            int32_t value = g_weight_cal_result;
+            Cpu0ParamWrite fields[] = {{37U, (u16)value}, {52U, 1U}};
+            int ok = value > 0 && value <= UINT16_MAX &&
+                     cpu0_commit_calibration(fields, 2U) == XST_SUCCESS;
+            if (ok) update_defect_threshold();
+            taskENTER_CRITICAL();
+            g_weight_cal_status = ok ? WEIGHT_CAL_SUCCESS : WEIGHT_CAL_FAIL_SAVE;
+            if (ok) g_weight_cal_progress = 100;
+            saving &= ~SAVE_WEIGHT;
+            taskEXIT_CRITICAL();
+            if (!ok) xil_printf("[WeightCal] EEPROM save failed\r\n");
+        }
+    }
+}
 
-    if (stage == CALIB_TYPE_RATED &&
-        (!cpu0_save_calibration_value(0x103AU, &RatedSpeedCalibration, g_calibration_result) ||
-         !cpu0_save_calibration_value(0x1048U, &WeightAdjustmentCoefficient, 1000) ||
-         !cpu0_save_calibration_value(0x103CU, &StartCompCoeff, 1000) ||
-         !cpu0_save_calibration_value(0x103EU, &StopCompCoeff, 1000) ||
-         !cpu0_save_calibration_value(0x1080U, &FirstStageStartCompCoeff, 1000)))
-        return 0;
-
-    if (request != g_speed_cal_request || g_calibration_status != CALIB_RUNNING) return 0;
-    return cpu0_save_calibration_value(0x1000U, &StateQuantity, StateQuantity | 1U);
+int cpu0_start_save_task(void)
+{
+    return xTaskCreate(calibration_save_task, "cal_save", 1024, NULL,
+                       tskIDLE_PRIORITY + 1, &save_task) == pdPASS;
 }
 
 static int32_t cpu0_cv_display(int32_t raw, float *ema)
@@ -768,7 +810,7 @@ void cpu0_modbus_compat_update(void)
 {
     cpu0_ch1_rt_dma_service();
     volatile Cpu1ControlStatus *status = cpu1_status_snapshot();
-    if (g_calibration_status == CALIB_RUNNING) {
+    if (!(saving & SAVE_SPEED) && g_calibration_status == CALIB_RUNNING) {
         volatile uint32_t *guard = cpu1_status_guard();
         uint32_t before = *guard;
         amp_barrier();
@@ -794,21 +836,23 @@ void cpu0_modbus_compat_update(void)
         } else if (status_valid &&
             result.speed_cal_request == g_speed_cal_request &&
             result.speed_cal_status != CALIB_IDLE) {
-            g_speed_cal_current_len = result.speed_cal_length_mm;
-            g_speed_cal_progress = result.speed_cal_progress;
-            CalibrationStatus_t next_status = (CalibrationStatus_t)result.speed_cal_status;
-            if (next_status == CALIB_SUCCESS) {
-                g_calibration_result = result.speed_cal_result;
-                g_calibration_speed = result.speed_cal_speed;
-                g_calibration_voltage = result.speed_cal_voltage;
-                if (!cpu0_save_speed_calibration(result.speed_cal_request))
-                    next_status = CALIB_FAIL_SAVE;
-                xil_printf("[SpeedCal] request=%u type=%u result=%d status=%u\r\n",
-                           (unsigned)result.speed_cal_request, (unsigned)g_calibration_type,
-                           (int)g_calibration_result, (unsigned)next_status);
+            taskENTER_CRITICAL();
+            if (g_calibration_status == CALIB_RUNNING &&
+                result.speed_cal_request == g_speed_cal_request) {
+                g_speed_cal_current_len = result.speed_cal_length_mm;
+                if (result.speed_cal_status == CALIB_SUCCESS) {
+                    g_calibration_result = result.speed_cal_result;
+                    g_calibration_speed = result.speed_cal_speed;
+                    g_calibration_voltage = result.speed_cal_voltage;
+                    g_speed_cal_progress = 99;
+                    saving |= SAVE_SPEED;
+                    xTaskNotify(save_task, SAVE_SPEED, eSetBits);
+                } else {
+                    g_speed_cal_progress = result.speed_cal_progress;
+                    g_calibration_status = (CalibrationStatus_t)result.speed_cal_status;
+                }
             }
-            if (result.speed_cal_request == g_speed_cal_request)
-                g_calibration_status = next_status;
+            taskEXIT_CRITICAL();
         }
     }
     static Cpu0RealtimeSnapshot runtime;
@@ -817,6 +861,15 @@ void cpu0_modbus_compat_update(void)
     Cpu0RealtimeSnapshot latest;
     TickType_t now = xTaskGetTickCount();
     int runtime_read_ok = cpu0_realtime_snapshot_read(&latest);
+    static uint32_t consecutive_fail;
+    if (runtime_seen || runtime_read_ok) ++g_bridge_reads;
+    if (!runtime_seen || runtime_read_ok) {
+        consecutive_fail = 0U;
+    } else {
+        ++g_bridge_read_fail;
+        if (++consecutive_fail > g_bridge_fail_peak)
+            g_bridge_fail_peak = consecutive_fail;
+    }
     if (runtime_read_ok) {
         if (!runtime_seen || latest.status_sequence != runtime.status_sequence)
             runtime_last_change = now;
@@ -824,6 +877,12 @@ void cpu0_modbus_compat_update(void)
         runtime_seen = 1U;
     }
     int runtime_valid = runtime_seen && now - runtime_last_change < pdMS_TO_TICKS(100U);
+    /* Reuse the bridge freshness policy even if a request overlaps a CPU1 write. */
+    taskENTER_CRITICAL();
+    weight_speed_valid = runtime_valid;
+    weight_speed_tick = runtime_last_change;
+    weight_speed = runtime.primary_speed_milli;
+    taskEXIT_CRITICAL();
     if (runtime_valid) {
         RealTimeTG = runtime.thickness_raw > 65535U
             ? 0U : (USHORT)runtime.thickness_raw;
@@ -844,7 +903,7 @@ void cpu0_modbus_compat_update(void)
     RealTimeDraftRatio = runtime_valid ? (USHORT)runtime.realtime_draft_ratio : 0U;
     RealTimeDValue = runtime_valid ? (USHORT)(int16_t)runtime.realtime_d_value : 0U;
     g_adc_ch0_avg = runtime_valid ? (int32_t)runtime.thickness_raw : 0;
-    if (g_weight_cal_status == WEIGHT_CAL_RUNNING &&
+    if (!(saving & SAVE_WEIGHT) && g_weight_cal_status == WEIGHT_CAL_RUNNING &&
         xTaskGetTickCount() - g_weight_cal_last_motion >= pdMS_TO_TICKS(30000U))
         g_weight_cal_status = WEIGHT_CAL_FAIL_TIMEOUT;
     Cpu0Ch1RealtimeSnapshot snapshot;
@@ -868,8 +927,16 @@ void cpu0_modbus_compat_update(void)
             if (sample > snapshot.maximum) snapshot.maximum = sample;
         }
         snapshot.average = sum / (int32_t)snapshot.sample_count;
-        g_adc_ch1_avg = snapshot.average;
-        if (new_frame && runtime_valid && g_weight_cal_status == WEIGHT_CAL_RUNNING) {
+        if (new_frame) {
+            taskENTER_CRITICAL();
+            g_adc_ch1_avg = snapshot.average;
+            front_sample_tick = xTaskGetTickCount();
+            front_sample_seen = 1U;
+            taskEXIT_CRITICAL();
+        }
+        taskENTER_CRITICAL();
+        if (new_frame && runtime_valid && !(saving & SAVE_WEIGHT) &&
+            g_weight_cal_status == WEIGHT_CAL_RUNNING) {
             /* Single-core weight calibration integrates primary roller speed
              * once per 20 ms CH1 frame and averages those same frames. */
             if (runtime.primary_speed_milli == 0U) {
@@ -889,26 +956,14 @@ void cpu0_modbus_compat_update(void)
                     ++g_cal_count;
                     if (g_cal_distance_mm == g_cal_target_mm) {
                         g_weight_cal_result = (int32_t)(g_cal_sum / (int64_t)g_cal_count);
-                        if (cpu0_save_calibration_value(0x104AU, &FrontCalibration,
-                                                        g_weight_cal_result)) {
-                            update_defect_threshold();
-                            if (g_weight_cal_status == WEIGHT_CAL_RUNNING) {
-                                if (cpu0_save_calibration_value(0x1068U, &TotalMonitorSwitch, 1)) {
-                                    g_weight_cal_status = WEIGHT_CAL_SUCCESS;
-                                } else {
-                                    xil_printf("[WeightCal] Failed to enable total monitoring in EEPROM\r\n");
-                                    g_weight_cal_status = WEIGHT_CAL_FAIL_SAVE;
-                                }
-                            }
-                        } else {
-                            xil_printf("[WeightCal] Failed to save nominal voltage: %d\r\n",
-                                       (int)g_weight_cal_result);
-                            g_weight_cal_status = WEIGHT_CAL_FAIL_SAVE;
-                        }
+                        g_weight_cal_progress = 99;
+                        saving |= SAVE_WEIGHT;
+                        xTaskNotify(save_task, SAVE_WEIGHT, eSetBits);
                     }
                 }
             }
         }
+        taskEXIT_CRITICAL();
         static Cpu0QualitySnapshot quality;
         {
             quality.sequence = snapshot.sequence;
@@ -950,7 +1005,8 @@ void cpu0_modbus_compat_update(void)
             if (runtime_valid) {
                 const Cpu0RealtimeSnapshot control = runtime;
                 if (runtime_read_ok)
-                    cpu0_ch1_spectrum_service(control.primary_speed_milli);
+                    cpu0_ch1_spectrum_service(control.primary_speed_milli,
+                                              control.status_sequence);
                 quality.position_mm = control.position_mm;
                 quality.speed_milli = control.primary_speed_milli;
                 quality.velocity_rpm_milli = control.primary_speed_milli;
@@ -1125,8 +1181,12 @@ volatile uint8_t g_history_idx, g_history_idx_1m, g_history_idx_5m, g_history_id
 
 void update_defect_threshold(void) {}
 volatile uint32_t g_speed_cal_request, g_speed_cal_options;
-void reset_speed_calibration(void) {
+int reset_speed_calibration(void) {
     taskENTER_CRITICAL();
+    if (saving & SAVE_SPEED) {
+        taskEXIT_CRITICAL();
+        return 0;
+    }
     g_speed_cal_pending_options = 0U;
     g_speed_cal_options = 0U;
     ++g_speed_cal_request;
@@ -1134,6 +1194,7 @@ void reset_speed_calibration(void) {
     g_speed_cal_progress = 0;
     g_speed_cal_current_len = 0;
     taskEXIT_CRITICAL();
+    return 1;
 }
 void start_speed_calibration(CalibrationType_t type) {
     taskENTER_CRITICAL();
@@ -1153,15 +1214,32 @@ void start_speed_calibration(CalibrationType_t type) {
 }
 CalibrationStatus_t get_speed_calibration_status(void) { return g_calibration_status; }
 int32_t get_speed_calibration_result(void) { return g_calibration_result; }
-void reset_weight_calibration(void) { g_weight_cal_status = WEIGHT_CAL_IDLE; g_cal_distance_mm = 0U; g_cal_sum = 0; g_cal_count = 0U; }
-void start_weight_calibration(u16 sample_length) {
-    Cpu0RealtimeSnapshot runtime;
-    int speed_is_zero = cpu0_realtime_snapshot_read(&runtime) && runtime.primary_speed_milli == 0U;
+int reset_weight_calibration(void) {
     taskENTER_CRITICAL();
-    if (g_weight_cal_status == WEIGHT_CAL_RUNNING) {
+    if (saving & SAVE_WEIGHT) {
         taskEXIT_CRITICAL();
-        return;
+        return 0;
     }
+    g_weight_cal_status = WEIGHT_CAL_IDLE;
+    g_weight_cal_distance_mm = 0U;
+    g_weight_cal_progress = 0;
+    g_weight_cal_result = 0;
+    g_cal_target_mm = 0U;
+    g_cal_distance_mm = 0U;
+    g_cal_sum = 0;
+    g_cal_count = 0U;
+    taskEXIT_CRITICAL();
+    return 1;
+}
+int start_weight_calibration(u16 sample_length) {
+    taskENTER_CRITICAL();
+    if (g_weight_cal_status == WEIGHT_CAL_RUNNING ||
+        (sample_length && (!weight_speed_valid ||
+         xTaskGetTickCount() - weight_speed_tick >= pdMS_TO_TICKS(100U)))) {
+        taskEXIT_CRITICAL();
+        return 0;
+    }
+    int speed_is_zero = weight_speed == 0U;
     g_weight_cal_distance_mm = 0U;
     g_weight_cal_last_motion = xTaskGetTickCount();
     g_cal_distance_mm = 0U;
@@ -1180,6 +1258,22 @@ void start_weight_calibration(u16 sample_length) {
     if (sample_length == 0U || speed_is_zero)
         xil_printf("[WeightCal] Start rejected: %s\r\n",
                    sample_length == 0U ? "sample length is zero" : "primary speed is zero");
+    return 1;
+}
+
+WeightCalView cpu0_weight_cal_view(void)
+{
+    taskENTER_CRITICAL();
+    WeightCalView view = {
+        .status = g_weight_cal_status,
+        .distance_mm = g_weight_cal_distance_mm,
+        .sample_length = g_cal_target_mm ? (u16)(g_cal_target_mm / 1000U) : SampleLength,
+        .voltage = FrontCalibration,
+        .progress = g_weight_cal_status == WEIGHT_CAL_SUCCESS ? 100U :
+                    g_weight_cal_status == WEIGHT_CAL_RUNNING ? (u16)g_weight_cal_progress : 0U
+    };
+    taskEXIT_CRITICAL();
+    return view;
 }
 WeightCalStatus_t get_weight_calibration_status(void) { return g_weight_cal_status; }
 int32_t get_weight_calibration_result(void) { return g_weight_cal_result; }

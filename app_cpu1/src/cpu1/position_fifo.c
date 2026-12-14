@@ -149,14 +149,14 @@ PositionFIFO *initPositionFIFO(int capacity, float deadzoneLength_mm,
 
 static void fifo_record_rejection(uint32_t kind, uint32_t pulses, uint32_t dt_us) {
   volatile AmpSlot *slot = &amp_shared()->cpu[1];
-  uint32_t sequence = slot->fifo_diag_seq;
-  slot->fifo_diag_seq = sequence + 1U;
+  uint32_t next = amp_next_publish_seq(slot->fifo_diag_seq);
+  slot->fifo_diag_seq = next - 1U;
   amp_barrier();
   slot->fifo_diag_kind = kind;
   slot->fifo_diag_pulses = pulses;
   slot->fifo_diag_dt_us = dt_us;
   amp_barrier();
-  slot->fifo_diag_seq = sequence + 2U;
+  slot->fifo_diag_seq = next;
 }
 
 static double getEncoderDeltaMm(volatile PositionFIFO *queue, uint32_t curr_pulse,

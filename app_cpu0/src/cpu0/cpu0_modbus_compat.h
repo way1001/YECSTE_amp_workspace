@@ -11,6 +11,7 @@ typedef enum { CALIB_TYPE_RATED = 0, CALIB_TYPE_HIGH, CALIB_TYPE_MEDIUM, CALIB_T
 typedef enum { WEIGHT_CAL_IDLE = 0, WEIGHT_CAL_RUNNING, WEIGHT_CAL_SUCCESS, WEIGHT_CAL_FAIL_ZERO, WEIGHT_CAL_FAIL_TIMEOUT, WEIGHT_CAL_FAIL_SAVE } WeightCalStatus_t;
 
 extern volatile int g_adc_ch1_avg;
+int cpu0_front_zero_sample(u16 *value);
 extern volatile u32 g_spectrum_data[];
 extern volatile uint16_t g_spec_smooth_export[];
 extern volatile int g_spectrum_ready;
@@ -55,10 +56,17 @@ void cpu0_modbus_compat_update(void);
 void start_speed_calibration(CalibrationType_t type);
 CalibrationStatus_t get_speed_calibration_status(void);
 int32_t get_speed_calibration_result(void);
-void reset_speed_calibration(void);
-void start_weight_calibration(u16 sample_length);
+int reset_speed_calibration(void);
+/* Zero means busy or unavailable. A rejected zero-speed request reports FAIL_ZERO. */
+int start_weight_calibration(u16 sample_length);
+typedef struct {
+    WeightCalStatus_t status;
+    uint32_t distance_mm;
+    u16 sample_length, voltage, progress;
+} WeightCalView;
+WeightCalView cpu0_weight_cal_view(void);
 WeightCalStatus_t get_weight_calibration_status(void);
 int32_t get_weight_calibration_result(void);
-void reset_weight_calibration(void);
+int reset_weight_calibration(void);
 void update_defect_threshold(void);
 #endif

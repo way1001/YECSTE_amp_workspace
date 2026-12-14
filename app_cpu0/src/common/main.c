@@ -7,6 +7,7 @@
 #include "xil_cache.h"
 #include "xil_io.h"
 #include "cpu0_eeprom_params.h"
+#include "cpu1_ecat_snapshot.h"
 #include "eeprom.h"
 #include "cpu0_ch1_rt_dma.h"
 #include "cpu0_ch1_pipeline.h"
@@ -14,6 +15,7 @@
 #include "mb.h"
 #include "semphr.h"
 #include "http/web_ip_cfg.h"
+int cpu0_start_save_task(void);
 void cpu0_modbus_compat_init(void);
 void cpu0_modbus_compat_update(void);
 #endif
@@ -95,9 +97,42 @@ static void modbus_task(void *arg)
     }
 }
 
+extern volatile uint32_t g_bridge_reads, g_bridge_read_fail, g_bridge_fail_peak;
+
+/* Called only by the low-priority 10 s heartbeat. Never wait for CPU1. */
+static void report_timing(void)
+{
+    static AmpTiming previous;
+    static uint32_t last_peak, quiet;
+    volatile AmpTimingBlock *block = amp_timing();
+    uint32_t guard = block->guard;
+    if (guard & 1U) return;
+    amp_barrier();
+    AmpTiming t = block->sample;
+    amp_barrier();
+    if (guard != block->guard || t.version != AMP_TIMING_ABI) return;
+
+    uint32_t peak = g_bridge_fail_peak;
+    int changed = t.overruns != previous.overruns ||
+                  t.command_stale != previous.command_stale ||
+                  (peak >= 100U && peak != last_peak);
+    if (previous.version && !changed && ++quiet < 6U) return;
+    quiet = 0U;
+    previous = t;
+    last_peak = peak;
+    xil_printf("[ECAT] cycles=%u exec_us=%u max=%u period_us=%u..%u over=%u fifo_us=%u pdo_maps=%u stale=%u bridge_fail=%u/%u peak=%u\r\n",
+               (unsigned)t.cycles, (unsigned)t.last_us, (unsigned)t.max_us,
+               (unsigned)t.period_min_us, (unsigned)t.period_max_us,
+               (unsigned)t.overruns, (unsigned)t.fifo_dt_us, (unsigned)t.pdo_maps,
+               (unsigned)t.command_stale, (unsigned)g_bridge_read_fail,
+               (unsigned)g_bridge_reads, (unsigned)peak);
+}
+
 static void cpu0_data_bridge_task(void *arg)
 {
     (void)arg;
+    /* Only this task publishes commands, after EEPROM and DMA are ready. */
+    cpu0_publish_command();
     for (;;) {
         cpu0_modbus_compat_update();
         cpu0_publish_command();
@@ -119,12 +154,18 @@ static void heartbeat_task(void *arg)
         g_amp_error = 4U;
         for (;;) { vTaskDelay(pdMS_TO_TICKS(1000)); }
     }
-    cpu0_publish_command();
     cpu0_modbus_compat_init();
     cpu0_ch1_pipeline_init();
     if (cpu0_ch1_rt_dma_init() != 0 || cpu0_ch1_rt_dma_start() != 0) {
         g_amp_error = 5U;
         for (;;) { vTaskDelay(pdMS_TO_TICKS(1000)); }
+    }
+    if (!cpu0_start_save_task() ||
+        xTaskCreate(cpu0_data_bridge_task, "data_bridge", 1024, NULL,
+                    tskIDLE_PRIORITY + 2, NULL) != pdPASS) {
+        g_amp_error = 9U;
+        vTaskDelete(NULL);
+        return;
     }
     lwip_init_task();
     web_ip_cfg_init();
@@ -155,6 +196,7 @@ static void heartbeat_task(void *arg)
 #if AMP_CPU_ID == 0
         if ((g_local_heartbeat % 100U) == 0U) {
             xil_printf("[AMP CPU0] heartbeat=%u CPU1=%u\r\n", (unsigned)g_local_heartbeat, (unsigned)g_peer_heartbeat);
+            if (shared->cpu[1].magic == AMP_MAGIC) report_timing();
             static uint32_t last_fifo_diag_seq;
             uint32_t sequence = shared->cpu[1].fifo_diag_seq;
             if (sequence == 0U) {
@@ -183,6 +225,9 @@ int main(void)
 {
     amp_map_shared();
 #if AMP_CPU_ID == 0
+    /* Discard retained commands on both debugger and flash starts. */
+    *cpu1_command_guard() = 1U;
+    amp_barrier();
     if (cpu0_is_qspi_boot()) {
         /* CPU1 is still parked. Discard heartbeat state left by a prior boot. */
         volatile AmpShared *shared = amp_shared();
@@ -198,11 +243,6 @@ int main(void)
     if (xTaskCreate(modbus_task, "modbus", 1024, NULL,
                     tskIDLE_PRIORITY + 2, NULL) != pdPASS) {
         g_amp_error = 8U;
-        for (;;) { __asm__ volatile("nop"); }
-    }
-    if (xTaskCreate(cpu0_data_bridge_task, "data_bridge", 1024, NULL,
-                    tskIDLE_PRIORITY + 2, NULL) != pdPASS) {
-        g_amp_error = 9U;
         for (;;) { __asm__ volatile("nop"); }
     }
 #endif

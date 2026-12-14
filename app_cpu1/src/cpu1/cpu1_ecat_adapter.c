@@ -6,6 +6,7 @@
 #include "cpu1_appl_io.h"
 #include "cpu1_control_runtime.h"
 #include "cpu1_params.h"
+#include "time_utils.h"
 #include "position_fifo.h"
 #include "ax58100hw.h"
 #include "esc.h"
@@ -18,7 +19,6 @@ extern void MainLoop(void) __attribute__((weak));
 extern int LINE_Init(void) __attribute__((weak));
 extern unsigned char HW_Init(void) __attribute__((weak));
 extern void HW_StartInterrupts(void) __attribute__((weak));
-extern uint32_t amp_read_us(void) __attribute__((weak));
 extern volatile PositionFIFO *g_pPositionFIFO;
 extern u16 DeadZoneLength;
 extern Cpu1AlarmState g_alarm_status;
@@ -32,9 +32,15 @@ extern volatile int32_t g_d_alarm_value;
 
 volatile uint16_t g_cpu1_al_status_code;
 
-static uint32_t cpu1_ecat_now_us(void)
+static void publish_timing(const AmpTiming *sample)
 {
-    return amp_read_us ? amp_read_us() : 0U;
+    volatile AmpTimingBlock *block = amp_timing();
+    uint32_t next = (block->guard & ~1U) + 2U;
+    block->guard = next - 1U;
+    amp_barrier();
+    block->sample = *sample;
+    amp_barrier();
+    block->guard = next;
 }
 
 void cpu1_ecat_task(void *argument)
@@ -44,6 +50,12 @@ void cpu1_ecat_task(void *argument)
     volatile AmpSlot *slot = &shared->cpu[1];
     volatile Cpu1ControlStatus *status = cpu1_status_snapshot();
     uint32_t init_status = 0U;
+    AmpTiming timing = {0};
+    publish_timing(&timing);
+    timing.version = AMP_TIMING_ABI;
+    uint32_t previous_start = 0U, report_cycles = 0U;
+    int have_start = 0;
+    timing.period_min_us = UINT32_MAX;
     uint32_t status_sequence = 0U;
 
     if (LINE_Init) {
@@ -97,11 +109,20 @@ void cpu1_ecat_task(void *argument)
     uint16_t applied_deadzone = 0U;
     extern uint32_t g_cpu1_trial_deadzone_mm;
     for (;;) {
+        uint32_t start = getSystemTime_us();
+        if (have_start) {
+            uint32_t period = start - previous_start;
+            if (period < timing.period_min_us)
+                timing.period_min_us = period;
+            if (period > timing.period_max_us) timing.period_max_us = period;
+        }
+        have_start = 1;
+        previous_start = start;
         slot->ecat_stage = 1U;
-        status_sequence += 2U;
+        status_sequence = amp_next_publish_seq(status_sequence);
         cpu1_snapshot_write_begin(cpu1_status_guard(), status_sequence);
         status->sequence = status_sequence | 1U;
-        uint32_t start = cpu1_ecat_now_us();
+
         /* CPU1 的应用 MainLoop 可能首次创建 FIFO，必须先同步 CPU0 参数。 */
         cpu1_params_sync();
         if (MainLoop) {
@@ -166,7 +187,7 @@ void cpu1_ecat_task(void *argument)
         cpu1_appl_outputs_publish(&outputs);
         cpu1_appl_alarm_publish(&alarms);
         slot->ecat_stage = 5U;
-        uint32_t elapsed = cpu1_ecat_now_us() - start;
+        uint32_t elapsed = getSystemTime_us() - start;
         slot->ecat_cycles++;
         status->ecat_cycles = slot->ecat_cycles;
         slot->ecat_last_us = elapsed;
@@ -176,6 +197,17 @@ void cpu1_ecat_task(void *argument)
         cpu1_snapshot_write_end(cpu1_status_guard(), status_sequence);
         slot->ecat_stage = 6U;
         amp_barrier();
+        if (elapsed > 1000U) ++timing.overruns;
+        if (++report_cycles == 100U) {
+            report_cycles = 0U;
+            timing.cycles = slot->ecat_cycles;
+            timing.last_us = elapsed;
+            timing.max_us = slot->ecat_max_us;
+            timing.fifo_dt_us = g_fifo_actual_dt_us;
+            timing.command_stale = g_command_stale_count;
+            timing.pdo_maps = g_pdo_rx_sequence;
+            publish_timing(&timing);
+        }
         vTaskDelayUntil(&last, pdMS_TO_TICKS(1));
     }
 }

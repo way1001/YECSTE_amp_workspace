@@ -4,6 +4,30 @@
 #include <stdint.h>
 #define AMP_SHARED_BASE 0x3F000000U
 #define AMP_MAGIC 0x59454331U
+
+/* Published IDs are even; zero means no publication since initialization.
+   Do not use for counters whose unsigned differences measure elapsed work. */
+static inline uint32_t amp_next_publish_seq(uint32_t current)
+{
+    uint32_t next = (current & ~1U) + 2U;
+    return next != 0U ? next : 2U;
+}
+/* Independent diagnostics, outside the v9 command/status ranges. */
+#define AMP_TIMING_ABI 0x544D0001U
+typedef struct {
+    uint32_t version, cycles, last_us, max_us;
+    uint32_t period_min_us, period_max_us, overruns, fifo_dt_us;
+    uint32_t command_stale, pdo_maps;
+} AmpTiming;
+typedef struct {
+    uint32_t guard;
+    AmpTiming sample;
+} AmpTimingBlock;
+_Static_assert(sizeof(AmpTimingBlock) == 44U, "timing ABI");
+static inline volatile AmpTimingBlock *amp_timing(void)
+{
+    return (volatile AmpTimingBlock *)(uintptr_t)(AMP_SHARED_BASE + 0x300U);
+}
 /* Each cache line has one writer; the whole 1 MiB section is noncacheable. */
 typedef struct {
   volatile uint32_t magic, heartbeat, peer_seen, error;

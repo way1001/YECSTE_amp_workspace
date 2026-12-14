@@ -31,6 +31,7 @@ void cpu1_params_sync(void)
     static uint32_t stale_cycles;
     if (!cpu1_command_snapshot_read(&command) || command.sequence == last_sequence) {
         if (stale_cycles < 100U && ++stale_cycles == 100U) {
+            ++g_command_stale_count; /* Once per continuous stale episode. */
             g_cpu1_quality_alarm_bits = 0U;
             g_cpu1_trial_deadzone_mm = 0U;
         }

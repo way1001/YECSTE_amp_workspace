@@ -1,4 +1,6 @@
 #include "xil_types.h"
+#include "xiltimer.h"
+#include "time_utils.h"
 #include "position_fifo.h"
 #include "cpu1_appl_io.h"
 #include "cpu1_control_runtime.h"
@@ -31,7 +33,19 @@ volatile int g_adc_ch0_avg = 0;
 volatile float g_cpu1_primary_velocity_p = 0.0f;
 volatile float g_cpu1_primary_velocity_s = 0.0f;
 
-uint32_t getSystemTime_us(void) { static uint32_t t; return ++t; }
+volatile uint32_t g_fifo_actual_dt_us, g_pdo_rx_sequence;
+uint32_t g_command_stale_count;
+
+uint32_t getSystemTime_us(void)
+{
+    XTime ticks;
+    const uint32_t hz = (COUNTS_PER_SECOND);
+    XTime_GetTime(&ticks);
+    /* Split first: ticks * 1e6 would overflow after ~15 hours.
+       Unsigned deltas remain valid across the 32-bit microsecond wrap. */
+    return (uint32_t)(ticks / hz) * 1000000U +
+           (uint32_t)(((ticks % hz) * 1000000ULL) / hz);
+}
 
 
 

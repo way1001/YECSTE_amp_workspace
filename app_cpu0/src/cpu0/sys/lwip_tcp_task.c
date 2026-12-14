@@ -433,7 +433,8 @@ static void tcp_server_thread(void *arg)
     /* 步骤2：从 EEPROM 0x100 加载 IP 配置（首次启动也会执行此步骤） */
     uint8_t ip_buf[12] = {0};  // 存储读取的 12 字节 IP 配置
     memset(ip_buf, 0xFF, 12);  // 初始化缓冲区为全 FF，避免残留脏数据
-if (EepromReadData(0x100, ip_buf, 12) == XST_SUCCESS) {
+    int ip_read_ok = EepromReadData(0x100, ip_buf, 12) == XST_SUCCESS;
+    if (ip_read_ok) {
     // 解析 EEPROM 中的配置（网络字节序）
     memcpy(&saved_addr.ip.addr, ip_buf, 4);
     memcpy(&saved_addr.netmask.addr, ip_buf + 4, 4);
@@ -607,8 +608,12 @@ if (mask != 0x00000000 && mask != 0xFFFFFFFF) {
         memcpy(WriteBuffer + 2, &ipaddr.addr, 4);
         memcpy(WriteBuffer + 6, &netmask.addr, 4);
         memcpy(WriteBuffer + 10, &gw.addr, 4);
-        EepromWriteData(WriteBuffer, 14);
-        xil_printf("[LWIP] Default IP saved to EEPROM 0x100\n");
+        if (!ip_read_ok)
+            xil_printf("[LWIP] EEPROM read failed, using temporary IP only\n");
+        else if (EepromWriteData(WriteBuffer, 14) == XST_SUCCESS)
+            xil_printf("[LWIP] Default IP saved to EEPROM 0x100\n");
+        else
+            xil_printf("[LWIP] Default IP EEPROM write failed\n");
       }
     }
 

@@ -55,7 +55,7 @@ static volatile uint8_t g_spec_prearmed;
 static uint8_t g_spec_stable_count;
 static uint8_t g_spec_stable;
 static uint8_t g_spec_stability_divider;
-static uint32_t g_spec_done_age_ms;
+static TickType_t g_spec_done_tick;
 static TickType_t g_spec_started_at;
 static TickType_t g_spec_report_after;
 static uint32_t g_spec_start_rt_ioc;
@@ -90,6 +90,11 @@ void cpu0_ch1_rt_dma_service(void)
 {
     static TickType_t last_failure;
     static uint8_t retry_delayed;
+    /* Run every bridge pass, even without a fresh CPU1 status or RT frame. */
+    if (RealTimeSpectrumDone &&
+        (TickType_t)(xTaskGetTickCount() - g_spec_done_tick) >= pdMS_TO_TICKS(2000U))
+        RealTimeSpectrumDone = 0U;
+
     if (!g_rt_recovery_pending)
         return;
     if (retry_delayed &&
@@ -249,7 +254,7 @@ static int cpu0_spectrum_abort(void)
     return result;
 }
 
-void cpu0_ch1_spectrum_service(uint32_t primary_speed_milli)
+void cpu0_ch1_spectrum_service(uint32_t primary_speed_milli, uint32_t status_sequence)
 {
     const uint16_t fixed_gear = FrontTensFixedGear;
     const uint16_t change_gear = FrontTensChangeGearA;
@@ -261,11 +266,6 @@ void cpu0_ch1_spectrum_service(uint32_t primary_speed_milli)
         40.0f * 3.1415926535f * 0.001f;
     float rated_speed = (float)RatedSpeed;
     uint32_t frame_len;
-    if (RealTimeSpectrumDone && g_spec_done_age_ms < 2000U) {
-        ++g_spec_done_age_ms;
-        if (g_spec_done_age_ms >= 2000U)
-            RealTimeSpectrumDone = 0U;
-    }
     if (g_spec_ready && rated_speed > 0.0f &&
         speed_m_per_min >= rated_speed * SPEC_SPEED_MIN_RATIO &&
         speed_m_per_min <= rated_speed * SPEC_SPEED_MAX_RATIO) {
@@ -273,15 +273,16 @@ void cpu0_ch1_spectrum_service(uint32_t primary_speed_milli)
         unsigned i;
         g_spec_ready = 0U;
         cpu0_spectrum_process_frame(g_spec_buf[g_spec_ready_index]);
-        snapshot.sequence = ++g_spec_sequence;
-        if (snapshot.sequence == 1U) xil_printf("[Spectrum] first result published\r\n");
+        if (g_spec_sequence == 0U) xil_printf("[Spectrum] first result published\r\n");
+        if (++g_spec_sequence == 0U) g_spec_sequence = 1U;
+        snapshot.sequence = g_spec_sequence;
         snapshot.valid = 1U;
         for (i = 0U; i < SPEC_SAMPLES; ++i)
             snapshot.data[i] = g_spectrum_data[i];
         cpu0_ch1_pipeline_publish_spectrum(&snapshot);
         g_spectrum_ready = 1;
+        g_spec_done_tick = xTaskGetTickCount();
         RealTimeSpectrumDone = 1U;
-        g_spec_done_age_ms = 0U;
         g_spec_write_index ^= 1U;
     }
     if (rated_speed <= 0.0f || speed_m_per_min < rated_speed * SPEC_SPEED_MIN_RATIO ||
@@ -292,8 +293,10 @@ void cpu0_ch1_spectrum_service(uint32_t primary_speed_milli)
         g_spec_ready = 0U;
         if (g_spec_active) {
             if (g_spec_sequence == 0U)
-                xil_printf("[Spectrum] capture aborted: speed(x10)=%u rated=%u\r\n",
-                           (unsigned)(speed_m_per_min * 10.0f), (unsigned)RatedSpeed);
+                xil_printf("[Spectrum] capture aborted: speed(x10)=%u rated=%u seq=%u rpm_milli=%u gear=%u/%u\r\n",
+                           (unsigned)(speed_m_per_min * 10.0f), (unsigned)RatedSpeed,
+                           (unsigned)status_sequence, (unsigned)primary_speed_milli,
+                           (unsigned)fixed_gear, (unsigned)change_gear);
             (void)cpu0_spectrum_abort();
         }
         return;
@@ -319,9 +322,11 @@ void cpu0_ch1_spectrum_service(uint32_t primary_speed_milli)
         if (frame_len < 1000U) frame_len = 1000U;
         if (frame_len > 640000U) frame_len = 640000U;
         if (cpu0_spectrum_start(frame_len) && g_spec_sequence == 0U)
-            xil_printf("[Spectrum] capture armed: samples=%u speed(x10)=%u rated=%u\r\n",
+            xil_printf("[Spectrum] capture armed: samples=%u speed(x10)=%u rated=%u seq=%u rpm_milli=%u gear=%u/%u\r\n",
                        (unsigned)frame_len, (unsigned)(speed_m_per_min * 10.0f),
-                       (unsigned)RatedSpeed);
+                       (unsigned)RatedSpeed, (unsigned)status_sequence,
+                       (unsigned)primary_speed_milli, (unsigned)fixed_gear,
+                       (unsigned)change_gear);
     }
 }
 

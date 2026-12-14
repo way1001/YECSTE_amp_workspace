@@ -20,6 +20,7 @@
  */
 #include "user_mb_app.h"
 #include "cpu0_modbus_compat.h"
+#include "cpu0_eeprom_params.h"
 #include "xstatus.h"
 #include "xil_printf.h"
 #include <string.h>
@@ -192,7 +193,6 @@ extern volatile CalibrationType_t g_calibration_type;
 extern void start_speed_calibration(CalibrationType_t type);
 extern CalibrationStatus_t get_speed_calibration_status(void);
 extern int32_t get_speed_calibration_result(void);
-extern void reset_speed_calibration(void);
 
 volatile uint8_t g_cal_current_stage = 0; // 0~4，全部完成时保持为4
 volatile uint8_t g_cal_global_status =
@@ -206,31 +206,8 @@ extern volatile uint8_t g_auto_dz_ref_valid;
 
 extern void initialize_calibration();
 
-/**
- * @brief 底层 EEPROM 写入辅助函数（私有）
- * @param eeprom_addr EEPROM 地址
- * @param modbus_idx  usSRegHoldEEPROMBuf 索引
- * @param value       要写入的值
- * @param target_var  需要同步的全局变量指针（可为 NULL）
- */
-static void save_single_to_eeprom(u16 eeprom_addr, int modbus_idx, u16 value,
-                                  u16 *target_var) {
-  u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
-  WriteBuffer[0] = (u8)(eeprom_addr >> 8);
-  WriteBuffer[1] = (u8)(eeprom_addr);
-  WriteBuffer[2] = (u8)(value & 0xFF);
-  WriteBuffer[3] = (u8)(value >> 8);
-
-  if (EepromWriteData(WriteBuffer, 4) == XST_SUCCESS) {
-    usSRegHoldEEPROMBuf[modbus_idx] = value;
-    if (target_var) {
-      *target_var = value;
-    }
-    xil_printf("[Modbus] EEPROM 0x%04X 写入成功: %d\n", eeprom_addr, value);
-  } else {
-    xil_printf("[Modbus] EEPROM 0x%04X 写入失败\n", eeprom_addr);
-  }
-}
+_Static_assert(sizeof(targetVariables) / sizeof(targetVariables[0]) ==
+               CPU0_MODBUS_PARAM_COUNT, "EEPROM parameter table length");
 
 // 写入 usSRegHoldBuf 数组指定位置元素的函数
 void writeSRegHoldBuf(int index, USHORT value) {
@@ -279,15 +256,6 @@ void assignValue(u16 writeAddress, u16 iRegIndex) {
   }
 }
 
-void assignValueAll(u16 writeAddress, u16 iRegIndex, u16 value) {
-  // 检查 writeAddress 是否在有效范围内
-  if (writeAddress >= 0x1000 && writeAddress <= 0x108E &&
-      (writeAddress - 0x1000) % 2 == 0) {
-    int index = (writeAddress - 0x1000) / 2;
-    usSRegHoldEEPROMBuf[iRegIndex] = value;
-    *targetVariables[index] = usSRegHoldEEPROMBuf[iRegIndex];
-  }
-}
 /**
  * Modbus slave input register callback function.
  *
@@ -377,6 +345,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
 
     if (eMode == MB_REG_READ) {
       AutoDeadzoneTelemetry dz = AutoDeadzoneReadTelemetry();
+      WeightCalView weight = cpu0_weight_cal_view();
       /* ----- 批量读取 ----- */
       while (usNRegs > 0) {
         USHORT usRegValue = 0;
@@ -625,7 +594,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
         case MB_REG_WEIGHT_CAL_STATUS: // 528 （原 ENABLE 位置）
         {
           UCHAR status = MB_CALIB_STATUS_IDLE;
-          switch (g_weight_cal_status) {
+          switch (weight.status) {
           case WEIGHT_CAL_IDLE:
             status = MB_CALIB_STATUS_IDLE;
             break;
@@ -651,13 +620,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
         }
         case MB_REG_WEIGHT_CAL_PROGRESS: // 529 （原 STATUS 位置）
         {
-          UCHAR progress = 0;
-          if (g_weight_cal_status == WEIGHT_CAL_RUNNING) {
-            progress = (UCHAR)g_weight_cal_progress;
-          } else if (g_weight_cal_status == WEIGHT_CAL_SUCCESS) {
-            progress = 100;
-          }
-          usRegValue = (USHORT)progress;
+          usRegValue = weight.progress;
           break;
         }
 
@@ -763,7 +726,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
               xil_printf("[Modbus] 额定速度标定启动\r\n");
             }
           } else if (usRegValue == 0) {
-            reset_speed_calibration();
+            if (!reset_speed_calibration()) return MB_ETIMEDOUT;
             g_cal_global_status = 0;
           }
           break;
@@ -775,7 +738,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
               xil_printf("[Modbus] 高速标定启动\r\n");
             }
           } else if (usRegValue == 0) {
-            reset_speed_calibration();
+            if (!reset_speed_calibration()) return MB_ETIMEDOUT;
             g_cal_global_status = 0;
           }
           break;
@@ -787,7 +750,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
               xil_printf("[Modbus] 中速标定启动\r\n");
             }
           } else if (usRegValue == 0) {
-            reset_speed_calibration();
+            if (!reset_speed_calibration()) return MB_ETIMEDOUT;
             g_cal_global_status = 0;
           }
           break;
@@ -799,7 +762,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
               xil_printf("[Modbus] 蠕行速度标定启动\r\n");
             }
           } else if (usRegValue == 0) {
-            reset_speed_calibration();
+            if (!reset_speed_calibration()) return MB_ETIMEDOUT;
             g_cal_global_status = 0;
           }
           break;
@@ -812,7 +775,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
               xil_printf("[Modbus] 寸行速度标定启动\r\n");
             }
           } else if (usRegValue == 0) {
-            reset_speed_calibration();
+            if (!reset_speed_calibration()) return MB_ETIMEDOUT;
             g_cal_global_status = 0;
           }
           break;
@@ -820,12 +783,12 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
           if (usRegValue == 1) {
             if (g_weight_cal_status != WEIGHT_CAL_RUNNING) {
               // 启动重量校准，采样长度从 weight_config.sample_length 获取
-              start_weight_calibration(SampleLength);
+              if (!start_weight_calibration(SampleLength)) return MB_ETIMEDOUT;
               if (g_weight_cal_status == WEIGHT_CAL_RUNNING)
                 xil_printf("[Modbus] 重量校准启动\n");
             }
           } else if (usRegValue == 0) {
-            reset_weight_calibration();
+            if (!reset_weight_calibration()) return MB_ETIMEDOUT;
             xil_printf("[Modbus] 重量校准重置\n");
           }
           break;
@@ -833,12 +796,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
           if (usRegValue == 1) {
             // 读取当前TG传感器值（与Web端一致）
             uint16_t tg_value = (uint16_t)Xil_In32(REG_THICK_AVG);
-            // 更新全局变量
-            TGCalibrationZero = tg_value;
-            // 保存到EEPROM（地址0x1040，Modbus索引32）
-            save_single_to_eeprom(0x1040, 32, tg_value, &TGCalibrationZero);
-            // 可选：更新 current_config（但非必须，Web端会重新加载）
-            // current_config.tg_zero = (int16_t)tg_value;
+            if (cpu0_write_param(PARAM_TG_ZERO, tg_value) != XST_SUCCESS) return MB_EIO;
             xil_printf("[Modbus] TG零点标定触发，值=%d\n", tg_value);
             initialize_calibration();
           }
@@ -847,8 +805,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
         case MB_REG_TG_CAL_CEILING_START:
           if (usRegValue == 1) {
             uint16_t tg_value = (uint16_t)Xil_In32(REG_THICK_AVG);
-            TGCalibrationCeiling = tg_value;
-            save_single_to_eeprom(0x1042, 33, tg_value, &TGCalibrationCeiling);
+            if (cpu0_write_param(PARAM_TG_CEILING, tg_value) != XST_SUCCESS) return MB_EIO;
             xil_printf("[Modbus] TG上限标定触发，值=%d\n", tg_value);
             initialize_calibration();
           }
@@ -857,17 +814,16 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
         case MB_REG_TG_CAL_FLOOR_START:
           if (usRegValue == 1) {
             uint16_t tg_value = (uint16_t)Xil_In32(REG_THICK_AVG);
-            TGCalibrationFloor = tg_value;
-            save_single_to_eeprom(0x1044, 34, tg_value, &TGCalibrationFloor);
+            if (cpu0_write_param(PARAM_TG_FLOOR, tg_value) != XST_SUCCESS) return MB_EIO;
             xil_printf("[Modbus] TG下限标定触发，值=%d\n", tg_value);
             initialize_calibration();
           }
           break;
         case MB_REG_FRONT_CAL_ZERO_START:
           if (usRegValue == 1) {
-            uint16_t zero_value = g_adc_ch1_avg;
-            ZeroVoltage = zero_value;
-            save_single_to_eeprom(0x101E, 15, zero_value, &ZeroVoltage);
+            uint16_t zero_value;
+            if (!cpu0_front_zero_sample(&zero_value)) return MB_EIO;
+            if (cpu0_write_param(PARAM_ZERO_VOLTAGE, zero_value) != XST_SUCCESS) return MB_EIO;
             xil_printf("[Modbus] 零点标定触发，值=%d\n", zero_value);
           }
           break;
@@ -906,13 +862,8 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
           if (nf > 65535.0f)
             nf = 65535.0f;
           uint16_t newFactor = (uint16_t)(nf + 0.5f);
-          CVDisplayAdjustmentFactor = newFactor;
-          save_single_to_eeprom(0x107C, 62, newFactor,
-                                &CVDisplayAdjustmentFactor);
-
-          u16 ref = (g_raw_cv_full > 0) ? (u16)(g_raw_cv_full) : 0;
-          CVCalibrationReferenceValue = ref;
-          save_single_to_eeprom(0x107E, 63, ref, &CVCalibrationReferenceValue);
+          u16 calibration[] = {newFactor, (u16)g_raw_cv_full};
+          if (cpu0_write_params(62U, calibration, 2U) != XST_SUCCESS) return MB_EIO;
 
           xil_printf("[CV Cal] Success: target=%d (0.01%%), raw=%d (0.01%%), "
                      "factor=%d(0.001%%)\n",
@@ -944,21 +895,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
             if (newCoeff > 10.0f)
               newCoeff = 10.0f;
             uint16_t newCoeffU16 = (uint16_t)(newCoeff * 1000.0f + 0.5f);
-            WeightAdjustmentCoefficient = newCoeffU16;
-            usSRegHoldEEPROMBuf[36] = newCoeffU16; // 索引 36 对应调节系数
-
-            // 写入 EEPROM 地址 0x1048
-            u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
-            WriteBuffer[0] = 0x10;
-            WriteBuffer[1] = 0x48;
-            WriteBuffer[2] = (uint8_t)(newCoeffU16 & 0xFF);
-            WriteBuffer[3] = (uint8_t)(newCoeffU16 >> 8);
-            if (EepromWriteData(WriteBuffer, 4) == XST_SUCCESS) {
-              xil_printf("[Modbus] 普通重量系数更新：%d → %d\n", measured,
-                         newCoeffU16);
-            } else {
-              xil_printf("[Modbus] EEPROM 写入失败（0x1048）\n");
-            }
+            if (cpu0_write_param(36U, newCoeffU16) != XST_SUCCESS) return MB_EIO;
           }
           break;
         case MB_REG_WEIGHT_FIRST_STAGE_START_MEAS_OFFSET:
@@ -988,21 +925,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
 
             uint16_t newCoeffU16 = (uint16_t)(newCoeff * 1000.0f + 0.5f);
 
-            FirstStageStartCompCoeff = newCoeffU16;
-            usSRegHoldEEPROMBuf[64] = newCoeffU16; // 索引 64 对应地址 0x1080
-
-            // 写入 EEPROM 地址 0x1080
-            u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
-            WriteBuffer[0] = 0x10;
-            WriteBuffer[1] = 0x80;
-            WriteBuffer[2] = (uint8_t)(newCoeffU16 & 0xFF);
-            WriteBuffer[3] = (uint8_t)(newCoeffU16 >> 8);
-
-            if (EepromWriteData(WriteBuffer, 4) == XST_SUCCESS) {
-              xil_printf("[Modbus] 第一段启动系数更新：→ %d\n", newCoeffU16);
-            } else {
-              xil_printf("[Modbus] EEPROM 写入失败（0x1080）\n");
-            }
+            if (cpu0_write_param(64U, newCoeffU16) != XST_SUCCESS) return MB_EIO;
           }
           break;
         case MB_REG_WEIGHT_START_MEAS_OFFSET:
@@ -1026,21 +949,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
             if (newCoeff > 10.0f)
               newCoeff = 10.0f;
             uint16_t newCoeffU16 = (uint16_t)(newCoeff * 1000.0f + 0.5f);
-            StartCompCoeff = newCoeffU16;
-            usSRegHoldEEPROMBuf[30] = newCoeffU16; // 索引 30
-
-            // 写入 EEPROM 地址 0x103C
-            u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
-            WriteBuffer[0] = 0x10;
-            WriteBuffer[1] = 0x3C;
-            WriteBuffer[2] = (uint8_t)(newCoeffU16 & 0xFF);
-            WriteBuffer[3] = (uint8_t)(newCoeffU16 >> 8);
-            if (EepromWriteData(WriteBuffer, 4) == XST_SUCCESS) {
-              xil_printf("[Modbus] 启动段系数更新：%.3f → %.3f\n", oldCoeff,
-                         newCoeff);
-            } else {
-              xil_printf("[Modbus] EEPROM 写入失败（0x103C）\n");
-            }
+            if (cpu0_write_param(30U, newCoeffU16) != XST_SUCCESS) return MB_EIO;
           }
           break;
 
@@ -1065,21 +974,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
             if (newCoeff > 10.0f)
               newCoeff = 10.0f;
             uint16_t newCoeffU16 = (uint16_t)(newCoeff * 1000.0f + 0.5f);
-            StopCompCoeff = newCoeffU16;
-            usSRegHoldEEPROMBuf[31] = newCoeffU16; // 索引 31
-
-            // 写入 EEPROM 地址 0x103E
-            u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
-            WriteBuffer[0] = 0x10;
-            WriteBuffer[1] = 0x3E;
-            WriteBuffer[2] = (uint8_t)(newCoeffU16 & 0xFF);
-            WriteBuffer[3] = (uint8_t)(newCoeffU16 >> 8);
-            if (EepromWriteData(WriteBuffer, 4) == XST_SUCCESS) {
-              xil_printf("[Modbus] 停止段系数更新：%.3f → %.3f\n", oldCoeff,
-                         newCoeff);
-            } else {
-              xil_printf("[Modbus] EEPROM 写入失败（0x103E）\n");
-            }
+            if (cpu0_write_param(31U, newCoeffU16) != XST_SUCCESS) return MB_EIO;
           }
           break;
         case MB_REG_WEIGHT_INCHING_MEAS_OFFSET:
@@ -1092,7 +987,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
             uint16_t measured = usRegValue;
             uint16_t target = PresetWeight;
             if (measured == 0) {
-              save_single_to_eeprom(0x1088, 68, 1000, &InchingCompCoeff);
+              if (cpu0_write_param(68U, 1000U) != XST_SUCCESS) return MB_EIO;
               break;
             }
             if (target == 0)
@@ -1115,20 +1010,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
               newCoeff = 10.0f;
 
             uint16_t newCoeffU16 = (uint16_t)(newCoeff * 1000.0f + 0.5f);
-            InchingCompCoeff = newCoeffU16;
-            usSRegHoldEEPROMBuf[68] = newCoeffU16; /* EEPROM 索引 68 → 0x1088 */
-
-            u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
-            WriteBuffer[0] = 0x10;
-            WriteBuffer[1] = 0x88;
-            WriteBuffer[2] = (uint8_t)(newCoeffU16 & 0xFF);
-            WriteBuffer[3] = (uint8_t)(newCoeffU16 >> 8);
-            if (EepromWriteData(WriteBuffer, 4) == XST_SUCCESS) {
-              xil_printf("[Modbus] 寸行段系数更新：%.3f → %.3f\n", oldCoeff,
-                         newCoeff);
-            } else {
-              xil_printf("[Modbus] EEPROM 写入失败（0x1088）\n");
-            }
+            if (cpu0_write_param(68U, newCoeffU16) != XST_SUCCESS) return MB_EIO;
           }
           break;
 
@@ -1138,7 +1020,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
             uint16_t measured = usRegValue;
             uint16_t target = PresetWeight;
             if (measured == 0) {
-              save_single_to_eeprom(0x108A, 69, 1000, &CreepCompCoeff);
+              if (cpu0_write_param(69U, 1000U) != XST_SUCCESS) return MB_EIO;
               break;
             }
             if (target == 0)
@@ -1161,20 +1043,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
               newCoeff = 10.0f;
 
             uint16_t newCoeffU16 = (uint16_t)(newCoeff * 1000.0f + 0.5f);
-            CreepCompCoeff = newCoeffU16;
-            usSRegHoldEEPROMBuf[69] = newCoeffU16; /* EEPROM 索引 69 → 0x108A */
-
-            u8 WriteBuffer[sizeof(AddressType) + PAGE_SIZE];
-            WriteBuffer[0] = 0x10;
-            WriteBuffer[1] = 0x8A;
-            WriteBuffer[2] = (uint8_t)(newCoeffU16 & 0xFF);
-            WriteBuffer[3] = (uint8_t)(newCoeffU16 >> 8);
-            if (EepromWriteData(WriteBuffer, 4) == XST_SUCCESS) {
-              xil_printf("[Modbus] 低速段系数更新：%.3f → %.3f\n", oldCoeff,
-                         newCoeff);
-            } else {
-              xil_printf("[Modbus] EEPROM 写入失败（0x108A）\n");
-            }
+            if (cpu0_write_param(69U, newCoeffU16) != XST_SUCCESS) return MB_EIO;
           }
           break;
         case MB_REG_AUTO_DZ_START:
@@ -1316,17 +1185,20 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
 
     /* write current register values with new values from the protocol stack. */
     case MB_REG_WRITE:
+      /* Preserve legacy reads, but reject the entire invalid write before IIC. */
+      if (!usNRegs || iRegIndex >= CPU0_MODBUS_PARAM_COUNT ||
+          usNRegs > CPU0_MODBUS_PARAM_COUNT - iRegIndex)
+        return MB_ENOREG;
+      for (unsigned i = 0; i < usNRegs; ++i) {
+        u16 value = ((u16)pucRegBuffer[2U*i] << 8) | pucRegBuffer[2U*i+1U];
+        if ((iRegIndex + i == 0U && (value & 1U) && g_calibration_status == CALIB_RUNNING) ||
+            (iRegIndex + i == 52U && value && g_weight_cal_status == WEIGHT_CAL_RUNNING))
+          return MB_ETIMEDOUT;
+      }
       while (usNRegs > 0) {
         u16 value = (u16)*pucRegBuffer++ << 8;
         value |= *pucRegBuffer++;
-        if (iRegIndex == 0U && (value & 1U) && g_calibration_status == CALIB_RUNNING)
-          return MB_ETIMEDOUT;
-        if (iRegIndex == 52U && value != 0U && g_weight_cal_status == WEIGHT_CAL_RUNNING)
-          return MB_ETIMEDOUT;
-        u16 writeAddress = 0x1000 + iRegIndex * 2;
-        u8 buffer[] = {(u8)(writeAddress >> 8), (u8)writeAddress, (u8)value, (u8)(value >> 8)};
-        if (EepromWriteData(buffer, sizeof(buffer)) != XST_SUCCESS) return MB_EIO;
-        assignValueAll(writeAddress, iRegIndex, value);
+        if (cpu0_write_param(iRegIndex, value) != XST_SUCCESS) return MB_EIO;
         g_usLastEEPROMIndex = iRegIndex;
         iRegIndex++;
         usNRegs--;

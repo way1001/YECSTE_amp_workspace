@@ -1,6 +1,8 @@
 #ifndef CPU1_CONTROL_RUNTIME_H
 #define CPU1_CONTROL_RUNTIME_H
 #include <stdint.h>
+extern volatile uint32_t g_fifo_actual_dt_us, g_pdo_rx_sequence;
+extern uint32_t g_command_stale_count;
 #include "cpu1_appl_io.h"
 typedef enum { CPU1_CALIB_IDLE=0, CPU1_CALIB_RUNNING, CPU1_CALIB_SUCCESS, CPU1_CALIB_FAIL_SPEED, CPU1_CALIB_FAIL_ZERO, CPU1_CALIB_FAIL_TIMEOUT } Cpu1CalibrationStatus;
 typedef enum { CPU1_CALIB_TYPE_RATED=0, CPU1_CALIB_TYPE_HIGH, CPU1_CALIB_TYPE_MEDIUM, CPU1_CALIB_TYPE_CREEP, CPU1_CALIB_TYPE_INCHING, CPU1_CALIB_TYPE_FRONT_DETECT } Cpu1CalibrationType;
