@@ -2,7 +2,6 @@
 #include "cpu1_control_runtime.h"
 #include "cpu1_appl_io.h"
 #include "cpu1_ecat_snapshot.h"
-#include "xil_printf.h"
 
 extern u16 T1Diameter, T2Diameter;
 extern float g_front_tension_ratio;
@@ -25,7 +24,6 @@ extern u16 StartCompCoeff, StopCompCoeff, FirstStageStartCompCoeff, InchingCompC
 
 void cpu1_params_sync(void)
 {
-    static uint8_t logged;
     static uint32_t last_sequence;
     Cpu1ControlCommand command;
     static uint32_t stale_cycles;
@@ -126,12 +124,6 @@ void cpu1_params_sync(void)
         g_cpu1_speed_cal_request = command.speed_cal_request;
         if ((command.speed_cal_options & 0xffffU) != 0U)
             g_cpu1_calibration_status = CPU1_CALIB_RUNNING;
-    }
-    if (!logged) {
-        xil_printf("[CPU1 PARAM] version=%u seq=%u deadzone=%u interval=1\r\n",
-                   (unsigned)command.version, (unsigned)command.sequence,
-                   (unsigned)DeadZoneLength);
-        logged = 1U;
     }
 }
 

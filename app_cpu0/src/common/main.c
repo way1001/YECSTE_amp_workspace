@@ -99,6 +99,27 @@ static void modbus_task(void *arg)
 
 extern volatile uint32_t g_bridge_reads, g_bridge_read_fail, g_bridge_fail_peak;
 
+/* Observe the applied FIFO setting, not the original command sequence.
+   A busy snapshot is retried on a later heartbeat, never in a spin loop. */
+static void report_fifo_once(void)
+{
+    static int reported;
+    if (reported) return;
+    volatile Cpu1ControlStatus *status = cpu1_status_snapshot();
+    uint32_t before = *cpu1_status_guard();
+    if (!before || (before & 1U)) return;
+    amp_barrier();
+    uint32_t version = status->version;
+    uint32_t seq = status->sequence;
+    uint32_t deadzone = status->active_deadzone_mm;
+    amp_barrier();
+    if (!cpu1_snapshot_guard_valid(before, *cpu1_status_guard()) ||
+        version != CPU1_SNAPSHOT_VERSION || !seq || (seq & 1U) || !deadzone) return;
+    reported = 1;
+    xil_printf("[FIFO] CPU1 status_version=%u status_seq=%u active_deadzone_mm=%u\r\n",
+               (unsigned)version, (unsigned)seq, (unsigned)deadzone);
+}
+
 /* Called only by the low-priority 10 s heartbeat. Never wait for CPU1. */
 static void report_timing(void)
 {
@@ -111,6 +132,7 @@ static void report_timing(void)
     AmpTiming t = block->sample;
     amp_barrier();
     if (guard != block->guard || t.version != AMP_TIMING_ABI) return;
+    report_fifo_once();
 
     uint32_t peak = g_bridge_fail_peak;
     int changed = t.overruns != previous.overruns ||

@@ -140,10 +140,6 @@ PositionFIFO *initPositionFIFO(int capacity, float deadzoneLength_mm,
 
   g_fifo_initialized = 1;
 
-  xil_printf("FIFO init: cap=%d, deadzone_milli=%d (%d points), interval_milli=%d, DMA=2ms\r\n",
-             STATIC_QUEUE_CAPACITY, (int)(deadzoneLength_mm * 1000.0f),
-             g_static_queue.targetQueueLength, (int)(targetInterval_mm * 1000.0f));
-
   return &g_static_queue;
 }
 
