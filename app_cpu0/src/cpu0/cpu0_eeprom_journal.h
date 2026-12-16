@@ -8,6 +8,9 @@
 #ifndef J_PHASE
 #define J_PHASE(phase) ((void)0)
 #endif
+#ifndef J_SKIP_PAGE
+#define J_SKIP_PAGE() ((void)0)
+#endif
 
 enum { J_A = 0x1e00, J_B = 0x1f00, J_SLOT = 256, J_COMMIT = 192,
        J_DONE = 224, J_DATA = 32, J_LEN = 144, J_MAIN = 0x1000 };
@@ -18,7 +21,7 @@ static struct {
     /* Readback must never overwrite the last verified slot or primary. */
     uint8_t check[J_DATA + J_LEN];
     uint32_t cache_crc;
-    int ready;
+    int ready, fast_write;
     int latest, blocked;
     unsigned scanned;
 } journal;
@@ -64,14 +67,40 @@ static int j_write(unsigned addr, const uint8_t *src, unsigned n)
     uint8_t packet[2 + PAGE_SIZE] = {addr >> 8, (uint8_t)addr};
     if (!n || addr % PAGE_SIZE + n > PAGE_SIZE || addr + n > 8192) return 0;
     memcpy(packet + 2, src, n);
+    if (journal.fast_write)
+        return EepromWriteChanged(packet, n + 2) == XST_SUCCESS;
     return EepromWriteData(packet, n + 2) == XST_SUCCESS;
 }
 
-static int j_pages(unsigned addr, const uint8_t *src, unsigned n)
+/* AT24C64D sequential READ crosses page boundaries. Compare both independent
+ * reads with the expected bytes. Boot/recovery keeps its 32-byte reads. */
+static int j_verify_image(unsigned addr, const uint8_t *expected, unsigned n)
+{
+    if (n > sizeof journal.check) return 0;
+    if (!journal.fast_write)
+        return j_read(addr, journal.check, n) && !memcmp(journal.check, expected, n);
+    for (unsigned pass = 0; pass < 2; ++pass)
+        if (EepromReadData(addr, journal.check, n) != XST_SUCCESS ||
+            memcmp(journal.check, expected, n)) return 0;
+    return 1;
+}
+
+static int j_pages(unsigned addr, const uint8_t *src, const uint8_t *prior, unsigned n)
 {
     for (unsigned pos = 0; pos < n; pos += PAGE_SIZE) {
         unsigned len = n - pos > PAGE_SIZE ? PAGE_SIZE : n - pos;
-        if (!j_write(addr + pos, src + pos, len)) return 0;
+        unsigned first = 0;
+        if (journal.fast_write) {
+            /* The inactive slot can be two versions behind. Compare against
+             * that slot's own bytes, not the current primary or the request. */
+            while (first < len && prior[pos+first] == src[pos+first]) ++first;
+            if (first == len) {
+                J_SKIP_PAGE();
+                continue;
+            }
+            while (len > first && prior[pos+len-1] == src[pos+len-1]) --len;
+        }
+        if (!j_write(addr+pos+first, src+pos+first, len-first)) return 0;
     }
     return 1;
 }
@@ -105,12 +134,26 @@ static void j_marker(uint8_t *dst, const uint8_t *r, unsigned at)
     j_put(dst + 12, j_crc(0, dst, 12));
 }
 
+/* Invalidate the old seal and stage the next body in the same page write.
+ * j_write verifies the entire 16-byte result before we touch the record.
+ * Only used when a separate finished slot still protects the original. */
+static int j_prepare_marker(unsigned base, uint8_t *r, unsigned at)
+{
+    j_marker(r+at, r, at);
+    r[at] = 0;
+    return j_write(base+at, r+at, 16);
+}
+
 static int j_seal(unsigned base, const uint8_t *r, unsigned at)
 {
     uint8_t tag[16], check[16];
     j_marker(tag, r, at);
-    return j_write(base + at + 1, tag + 1, 15) &&
-           j_write(base + at, tag, 1) &&
+    /* First transaction and old PENDING records can lack the staged body.
+     * At boot, r is the double-read physical slot, not a live parameter. */
+    if (r[at] != 0 || memcmp(r+at+1, tag+1, 15)) {
+        if (!j_write(base + at + 1, tag + 1, 15)) return 0;
+    }
+    return j_write(base + at, tag, 1) &&
            j_read(base + at, check, 16) && !memcmp(tag, check, 16);
 }
 
@@ -141,10 +184,9 @@ static int j_apply(int i)
 {
     const uint8_t *r = journal.slots[i];
     J_PHASE(EE_PRIMARY);
-    if (!j_pages(J_MAIN, r+J_DATA, J_LEN)) return 0;
+    if (!j_pages(J_MAIN, r+J_DATA, journal.primary, J_LEN)) return 0;
     J_PHASE(EE_PRIMARY_VERIFY);
-    if (!j_read(J_MAIN, journal.check, J_LEN) ||
-        memcmp(journal.check, r+J_DATA, J_LEN)) return 0;
+    if (!j_verify_image(J_MAIN, r+J_DATA, J_LEN)) return 0;
     J_PHASE(EE_DONE);
     return j_seal(i ? J_B : J_A, r, J_DONE);
 }
@@ -154,6 +196,7 @@ static int j_boot_scan(void)
 {
     int state[2];
     journal.ready = 0;
+    journal.fast_write = 0;
     journal.blocked = 1;
     journal.latest = -1;
     journal.scanned = 0;
@@ -237,14 +280,14 @@ static int j_commit(unsigned kind)
         unsigned base = i ? J_B : J_A;
         uint32_t seq = last < 0 ? 1 : j_get(journal.slots[last]+8) + 1U;
         uint8_t *r = journal.slots[i], zero = 0;
-        J_PHASE(EE_INVALIDATE);
-        if (!j_write(base + J_COMMIT, &zero, 1) ||
-            !j_write(base + J_DONE, &zero, 1)) return 0;
-        if (last < 0 && !j_empty(r+J_COMMIT+1, 15)) {
-            memset(r+J_COMMIT+1, 255, 15);
-            if (!j_write(base+J_COMMIT+1, r+J_COMMIT+1, 15)) return 0;
-        }
-        J_PHASE(EE_SLOT);
+        int prior_state = j_inspect(r);
+        if (prior_state == J_BAD || prior_state == J_PENDING) return 0;
+        /* PREPARING can contain a torn image. Use the original device
+         * compare path until the slot has been completely rewritten. */
+        journal.fast_write = prior_state == J_FINISHED || prior_state == J_EMPTY;
+        memcpy(journal.check, r, J_DATA+J_LEN);
+        /* Build only in RAM. No slot data may be written until both old
+         * markers have been invalidated and read back successfully. */
         memset(r, 0, J_DATA);
         memcpy(r, "EPJ1", 4);
         j_put(r+4, 0x00010001U);
@@ -254,10 +297,26 @@ static int j_commit(unsigned kind)
         j_put(r+16, j_crc(0, journal.primary, J_LEN));
         memcpy(r+J_DATA, journal.target, J_LEN);
         j_put(r+28, j_checksum(r));
+        J_PHASE(EE_INVALIDATE);
+        if (last >= 0) {
+            if (!j_prepare_marker(base, r, J_COMMIT) ||
+                !j_prepare_marker(base, r, J_DONE)) return 0;
+        } else {
+            /* With no peer, boot uses the previous-image CRC to distinguish
+             * a damaged first commit. Keep its body erased until slot verify. */
+            if (!j_write(base+J_COMMIT, &zero, 1) ||
+                !j_write(base+J_DONE, &zero, 1)) return 0;
+            r[J_COMMIT] = r[J_DONE] = 0;
+            if (!j_empty(r+J_COMMIT+1, 15)) {
+                memset(r+J_COMMIT+1, 255, 15);
+                if (!j_write(base+J_COMMIT+1, r+J_COMMIT+1, 15)) return 0;
+            }
+        }
+        J_PHASE(EE_SLOT);
         uint8_t *check = journal.check;
-        if (!j_pages(base, r, J_DATA+J_LEN)) return 0;
+        if (!j_pages(base, r, check, J_DATA+J_LEN)) return 0;
         J_PHASE(EE_SLOT_VERIFY);
-        if (!j_read(base, check, J_DATA+J_LEN) || memcmp(check, r, J_DATA+J_LEN) ||
+        if (!j_verify_image(base, r, J_DATA+J_LEN) ||
             j_checksum(check) != j_get(check+28)) return 0;
         J_PHASE(EE_COMMIT);
         if (!j_seal(base, r, J_COMMIT)) return 0;
@@ -271,6 +330,7 @@ static int j_commit(unsigned kind)
         memcpy(journal.primary, check, J_LEN);
         journal.latest = i;
         journal.cache_crc = j_cache_checksum();
+        journal.fast_write = 0;
     }
     journal.blocked = 0;
     return 1;

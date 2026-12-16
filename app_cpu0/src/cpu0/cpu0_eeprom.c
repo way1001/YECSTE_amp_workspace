@@ -353,7 +353,7 @@ static int eeprom_send(u8 *buffer, u16 byte_count)
 
 static int eeprom_read_locked(AddressType address, u8 *buffer, u16 byte_count);
 
-int EepromWriteData(u8 *buffer, u16 byte_count)
+static int eeprom_write_verified(u8 *buffer, u16 byte_count, int compare_first)
 {
     if (!buffer || byte_count <= sizeof(AddressType) ||
         byte_count > sizeof(AddressType) + PAGE_SIZE) return XST_FAILURE;
@@ -364,14 +364,15 @@ int EepromWriteData(u8 *buffer, u16 byte_count)
         xSemaphoreTake(g_eeprom_mutex, EEPROM_TIMEOUT_TICKS) != pdTRUE)
         return XST_FAILURE;
 
-    /* Compare the device, not a RAM mirror that may hold a temporary override.
-       Keep the bus lock through the write-cycle ACK poll and verification. */
+    /* Only the journal can supply a pre-compared write. Both paths hold the
+       bus lock through the write-cycle ACK poll and device readback. */
     /* Keep flag writes one byte wide, but use the legacy two-byte IIC read. */
     u16 read_length = (length == 1U && address < 8191U) ? 2U : length;
     u8 previous[PAGE_SIZE];
-    int result = eeprom_read_locked(address, previous, read_length);
+    int result = compare_first ? eeprom_read_locked(address, previous, read_length)
+                               : XST_SUCCESS;
     const u8 *payload = buffer + sizeof(AddressType);
-    if (result == XST_SUCCESS && memcmp(previous, payload, length) != 0) {
+    if (result == XST_SUCCESS && (!compare_first || memcmp(previous, payload, length) != 0)) {
         PARAM_COUNT_IO(address, writes);
         result = eeprom_send(buffer, byte_count);
         if (result == XST_SUCCESS) {
@@ -385,6 +386,16 @@ int EepromWriteData(u8 *buffer, u16 byte_count)
     if (result != XST_SUCCESS) XIic_Reset(&IicInstance);
     xSemaphoreGive(g_eeprom_mutex);
     return result;
+}
+
+int EepromWriteData(u8 *buffer, u16 byte_count)
+{
+    return eeprom_write_verified(buffer, byte_count, 1);
+}
+
+int EepromWriteChanged(u8 *buffer, u16 byte_count)
+{
+    return eeprom_write_verified(buffer, byte_count, 0);
 }
 
 /*****************************************************************************/

@@ -17,6 +17,8 @@ int Eeprom_Init(void);
 int IicEepromExample();
 
 int EepromWriteData(u8 *buffer, u16 byte_count);
+/* Journal only: a verified cache already identified a changed page. */
+int EepromWriteChanged(u8 *buffer, u16 byte_count);
 
 int EepromReadData(u16 Address, u8 *BufferPtr, u16 ByteCount);
 

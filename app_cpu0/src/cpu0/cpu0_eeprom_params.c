@@ -103,6 +103,7 @@ static void save_phase(unsigned next, TickType_t now)
     active_phase = next;
 }
 #define J_PHASE(next) save_phase((next), xTaskGetTickCount())
+#define J_SKIP_PAGE() (++cpu0_param_io.skipped)
 #endif
 #include "cpu0_eeprom_journal.h"
 _Static_assert((int)J_LEN == (int)BOOT_BYTES, "Journal size mismatch");
