@@ -6,6 +6,7 @@
 #include "cpu1_appl_io.h"
 #include "cpu1_control_runtime.h"
 #include "cpu1_params.h"
+#include "cpu1_timing.h"
 #include "time_utils.h"
 #include "position_fifo.h"
 #include "ax58100hw.h"
@@ -51,6 +52,8 @@ void cpu1_ecat_task(void *argument)
     volatile Cpu1ControlStatus *status = cpu1_status_snapshot();
     uint32_t init_status = 0U;
     AmpTiming timing = {0};
+    Cpu1TimingState phases = {0};
+    timing.run_min_period_us = UINT32_MAX;
     publish_timing(&timing);
     timing.version = AMP_TIMING_ABI;
     uint32_t previous_start = 0U, report_cycles = 0U;
@@ -110,8 +113,8 @@ void cpu1_ecat_task(void *argument)
     extern uint32_t g_cpu1_trial_deadzone_mm;
     for (;;) {
         uint32_t start = getSystemTime_us();
+        uint32_t period = start - previous_start;
         if (have_start) {
-            uint32_t period = start - previous_start;
             if (period < timing.period_min_us)
                 timing.period_min_us = period;
             if (period > timing.period_max_us) timing.period_max_us = period;
@@ -124,7 +127,7 @@ void cpu1_ecat_task(void *argument)
         status->sequence = status_sequence | 1U;
 
         /* CPU1 的应用 MainLoop 可能首次创建 FIFO，必须先同步 CPU0 参数。 */
-        cpu1_params_sync();
+        int applied = cpu1_params_sync();
         if (MainLoop) {
             MainLoop();
         }
@@ -198,6 +201,7 @@ void cpu1_ecat_task(void *argument)
         slot->ecat_stage = 6U;
         amp_barrier();
         if (elapsed > 1000U) ++timing.overruns;
+        cpu1_timing_record(&timing, &phases, period, elapsed, applied, g_command_stale_count);
         if (++report_cycles == 100U) {
             report_cycles = 0U;
             timing.cycles = slot->ecat_cycles;

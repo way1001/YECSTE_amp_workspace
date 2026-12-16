@@ -13,17 +13,24 @@ static inline uint32_t amp_next_publish_seq(uint32_t current)
     return next != 0U ? next : 2U;
 }
 /* Independent diagnostics, outside the v9 command/status ranges. */
-#define AMP_TIMING_ABI 0x544D0001U
+#define AMP_TIMING_ABI 0x544D0002U
+#define AMP_BOOT_CYCLES 100U
+#define AMP_PERIOD_LOW_US 900U
+#define AMP_PERIOD_HIGH_US 1100U
 typedef struct {
     uint32_t version, cycles, last_us, max_us;
     uint32_t period_min_us, period_max_us, overruns, fifo_dt_us;
     uint32_t command_stale, pdo_maps;
+    uint32_t first_period_us, boot_max_us, boot_min_period_us, boot_max_period_us;
+    uint32_t run_max_us, run_min_period_us, run_max_period_us, run_overruns;
+    uint32_t short_periods, long_periods, period_streak_max;
+    uint32_t command_seen, command_wait_cycles, startup_stale, post_command_stale;
 } AmpTiming;
 typedef struct {
     uint32_t guard;
     AmpTiming sample;
 } AmpTimingBlock;
-_Static_assert(sizeof(AmpTimingBlock) == 44U, "timing ABI");
+_Static_assert(sizeof(AmpTimingBlock) == 104U, "timing ABI");
 static inline volatile AmpTimingBlock *amp_timing(void)
 {
     return (volatile AmpTimingBlock *)(uintptr_t)(AMP_SHARED_BASE + 0x300U);

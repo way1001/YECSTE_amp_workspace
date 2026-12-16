@@ -136,10 +136,20 @@ static void report_timing(void)
 
     uint32_t peak = g_bridge_fail_peak;
     int changed = t.overruns != previous.overruns ||
+                  t.short_periods != previous.short_periods ||
+                  t.long_periods != previous.long_periods ||
+                  t.command_seen != previous.command_seen ||
                   t.command_stale != previous.command_stale ||
                   (peak >= 100U && peak != last_peak);
     if (previous.version && !changed && ++quiet < 6U) return;
     quiet = 0U;
+    if (!previous.version || t.command_seen != previous.command_seen ||
+        t.cycles < previous.cycles) {
+        xil_printf("[ECAT BOOT] n=%u first_us=%u exec_max_us=%u period_us=%u..%u\r\n",
+                   (unsigned)AMP_BOOT_CYCLES, (unsigned)t.first_period_us,
+                   (unsigned)t.boot_max_us, (unsigned)t.boot_min_period_us,
+                   (unsigned)t.boot_max_period_us);
+    }
     previous = t;
     last_peak = peak;
     xil_printf("[ECAT] cycles=%u exec_us=%u max=%u period_us=%u..%u over=%u fifo_us=%u pdo_maps=%u stale=%u bridge_fail=%u/%u peak=%u\r\n",
@@ -148,6 +158,15 @@ static void report_timing(void)
                (unsigned)t.overruns, (unsigned)t.fifo_dt_us, (unsigned)t.pdo_maps,
                (unsigned)t.command_stale, (unsigned)g_bridge_read_fail,
                (unsigned)g_bridge_reads, (unsigned)peak);
+    if (t.run_min_period_us != UINT32_MAX)
+        xil_printf("[ECAT RUN] exec_max_us=%u period_us=%u..%u over=%u short=%u long=%u streak_max=%u\r\n",
+                   (unsigned)t.run_max_us, (unsigned)t.run_min_period_us,
+                   (unsigned)t.run_max_period_us, (unsigned)t.run_overruns,
+                   (unsigned)t.short_periods, (unsigned)t.long_periods,
+                   (unsigned)t.period_streak_max);
+    xil_printf("[ECAT CMD] seen=%u wait_cycles=%u startup_stale=%u post_stale=%u\r\n",
+               (unsigned)t.command_seen, (unsigned)t.command_wait_cycles,
+               (unsigned)t.startup_stale, (unsigned)t.post_command_stale);
 }
 
 static void cpu0_data_bridge_task(void *arg)

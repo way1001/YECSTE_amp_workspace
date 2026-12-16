@@ -1,4 +1,5 @@
 #ifndef CPU1_PARAMS_H
 #define CPU1_PARAMS_H
-void cpu1_params_sync(void);
+/* Nonzero only when this cycle applied a new command. */
+int cpu1_params_sync(void);
 #endif
