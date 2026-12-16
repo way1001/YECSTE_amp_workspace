@@ -2,11 +2,15 @@
 #define CPU0_STORAGE_TRACE_H
 
 #include <stdint.h>
+/* Set to 1 for board validation. Keep errors enabled in normal builds. */
+#ifndef CPU0_STORAGE_VERBOSE
+#define CPU0_STORAGE_VERBOSE 0
+#endif
 #ifndef CPU0_EEPROM_LOG
 #define CPU0_EEPROM_LOG 1
 #endif
 #ifndef CPU0_EEPROM_TIMING
-#define CPU0_EEPROM_TIMING CPU0_EEPROM_LOG
+#define CPU0_EEPROM_TIMING CPU0_STORAGE_VERBOSE
 #endif
 #if CPU0_EEPROM_LOG && CPU0_EEPROM_TIMING
 enum { EE_CACHE, EE_PREP, EE_INVALIDATE, EE_SLOT, EE_SLOT_VERIFY, EE_COMMIT,
@@ -21,10 +25,10 @@ extern Cpu0EepromIo cpu0_param_io;
 #define CPU0_MODBUS_TIMING 1
 #endif
 #ifndef CPU0_MB_SLOW_MS
-#define CPU0_MB_SLOW_MS 100U
+#define CPU0_MB_SLOW_MS (CPU0_STORAGE_VERBOSE ? 100U : 250U)
 #endif
 #ifndef CPU0_MB_STARTUP_TRACE
-#define CPU0_MB_STARTUP_TRACE 1
+#define CPU0_MB_STARTUP_TRACE CPU0_STORAGE_VERBOSE
 #endif
 #if CPU0_MB_STARTUP_TRACE
 void cpu0_mb_startup_report(void);

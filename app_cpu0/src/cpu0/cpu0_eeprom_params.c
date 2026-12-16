@@ -158,6 +158,7 @@ static int finish_save(unsigned kind)
 {
 #if CPU0_EEPROM_LOG
     Cpu0Trace e = {.index = save_first, .status = "rejected"};
+#if CPU0_STORAGE_VERBOSE || CPU0_EEPROM_TIMING
     for (unsigned i = 0; i < J_LEN; i += 2) {
         const uint8_t *a = journal.primary+i, *b = journal.target+i;
         if (a[0] == b[0] && a[1] == b[1]) continue;
@@ -168,12 +169,13 @@ static int finish_save(unsigned kind)
         }
     }
 #endif
+#endif
     int result = XST_FAILURE;
     if (!j_loadable(journal.target)) {
         journal.blocked = 0; /* Rejected before the first write. */
     } else if (j_commit(kind)) {
         result = XST_SUCCESS;
-#if CPU0_EEPROM_LOG
+#if CPU0_EEPROM_LOG && (CPU0_STORAGE_VERBOSE || CPU0_EEPROM_TIMING)
         e.status = e.count ? "SAVE" : "unchanged";
         if (e.count && journal.latest >= 0) {
             const uint8_t *r = journal.slots[journal.latest];
@@ -185,7 +187,8 @@ static int finish_save(unsigned kind)
     }
 #if CPU0_EEPROM_LOG
     if (journal.blocked) e.status = "transaction unresolved, saves blocked until reboot";
-    save_trace_end(&e);
+    if (CPU0_STORAGE_VERBOSE || CPU0_EEPROM_TIMING || result != XST_SUCCESS || journal.blocked)
+        save_trace_end(&e);
 #endif
     return result;
 }

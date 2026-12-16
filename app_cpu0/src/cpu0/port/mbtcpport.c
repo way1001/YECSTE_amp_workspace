@@ -700,8 +700,9 @@ BOOL xMBTCPPortSendResponse(const UCHAR *frame, USHORT length)
        protocol handler overwrites the original request with its response. */
     request_trace.ms = (xTaskGetTickCount() - dispatch_tick) * portTICK_PERIOD_MS;
     int exception = length > MB_TCP_FUNC && (frame[MB_TCP_FUNC] & 0x80U);
-    if (request_trace.fc && (!sent || exception || request_trace.fc == 6 ||
-        request_trace.fc == 16 || request_trace.ms + request_trace.wait_ms >= CPU0_MB_SLOW_MS)) {
+    if (request_trace.fc && (!sent || exception ||
+        (CPU0_STORAGE_VERBOSE && (request_trace.fc == 6 || request_trace.fc == 16)) ||
+        request_trace.ms + request_trace.wait_ms >= CPU0_MB_SLOW_MS)) {
         request_trace.status = !sent ? "send_failed" : exception ? "exception" : "queued";
         cpu0_trace_push(&request_trace);
     }
