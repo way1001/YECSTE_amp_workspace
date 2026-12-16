@@ -16,7 +16,6 @@
 #include "semphr.h"
 #include "http/web_ip_cfg.h"
 int cpu0_start_save_task(void);
-void cpu0_modbus_compat_init(void);
 void cpu0_modbus_compat_update(void);
 #endif
 #if AMP_CPU_ID == 1
@@ -154,7 +153,6 @@ static void heartbeat_task(void *arg)
         g_amp_error = 4U;
         for (;;) { vTaskDelay(pdMS_TO_TICKS(1000)); }
     }
-    cpu0_modbus_compat_init();
     cpu0_ch1_pipeline_init();
     if (cpu0_ch1_rt_dma_init() != 0 || cpu0_ch1_rt_dma_start() != 0) {
         g_amp_error = 5U;

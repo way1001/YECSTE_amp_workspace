@@ -1328,15 +1328,3 @@ volatile u8 g_auto_deadzone_start, g_auto_dz_ref_valid;
 volatile u32 g_spectrum_data[256];
 volatile uint16_t g_spec_smooth_export[256];
 volatile int g_spectrum_ready;
-
-void cpu0_modbus_compat_init(void)
-{
-    StateQuantity = cpu0_state_quantity;
-    RearDraft = cpu0_rear_draft;
-    TotalDraftMultiple = cpu0_total_draft_multiple;
-    DeadZoneLength = cpu0_deadzone_length;
-    MagnificationRatio = cpu0_magnification_ratio;
-    TGCalibrationZero = cpu0_tg_calibration_zero;
-    TGCalibrationCeiling = cpu0_tg_calibration_ceiling;
-    TGCalibrationFloor = cpu0_tg_calibration_floor;
-}

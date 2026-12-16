@@ -20,10 +20,4 @@ static inline int cpu0_write_param(unsigned index, unsigned short value)
     return cpu0_write_params(index, &value, 1U);
 }
 void cpu0_publish_command(void);
-extern unsigned short cpu0_rear_draft, cpu0_total_draft_multiple;
-extern unsigned short cpu0_deadzone_length, cpu0_magnification_ratio;
-extern unsigned short cpu0_state_quantity;
-extern unsigned short cpu0_tg_calibration_zero;
-extern unsigned short cpu0_tg_calibration_ceiling;
-extern unsigned short cpu0_tg_calibration_floor;
 #endif

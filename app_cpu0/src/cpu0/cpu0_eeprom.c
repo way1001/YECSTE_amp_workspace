@@ -354,13 +354,15 @@ int EepromWriteData(u8 *buffer, u16 byte_count)
 
     /* Compare the device, not a RAM mirror that may hold a temporary override.
        Keep the bus lock through the write-cycle ACK poll and verification. */
+    /* Keep flag writes one byte wide, but use the legacy two-byte IIC read. */
+    u16 read_length = (address == 2U && length == 1U) ? 2U : length;
     u8 previous[PAGE_SIZE];
-    int result = eeprom_read_locked(address, previous, length);
+    int result = eeprom_read_locked(address, previous, read_length);
     const u8 *payload = buffer + sizeof(AddressType);
     if (result == XST_SUCCESS && memcmp(previous, payload, length) != 0) {
         result = eeprom_send(buffer, byte_count);
         if (result == XST_SUCCESS) {
-            result = eeprom_read_locked(address, previous, length);
+            result = eeprom_read_locked(address, previous, read_length);
             if (result == XST_SUCCESS && memcmp(previous, payload, length) != 0)
                 result = XST_FAILURE;
         }
