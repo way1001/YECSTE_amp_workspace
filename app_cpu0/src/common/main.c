@@ -7,6 +7,7 @@
 #include "xil_cache.h"
 #include "xil_io.h"
 #include "cpu0_eeprom_params.h"
+#include "cpu0_storage_trace.h"
 #include "cpu1_ecat_snapshot.h"
 #include "eeprom.h"
 #include "cpu0_ch1_rt_dma.h"
@@ -150,6 +151,7 @@ static void heartbeat_task(void *arg)
     shared->cpu[0].peer_seen = 0;
     shared->cpu[0].error = 0;
     if (Eeprom_Init() != XST_SUCCESS || cpu0_eeprom_load() != XST_SUCCESS) {
+        xil_printf("[EEPROM] CPU0 startup stopped, error=4\r\n");
         g_amp_error = 4U;
         for (;;) { vTaskDelay(pdMS_TO_TICKS(1000)); }
     }
@@ -192,6 +194,10 @@ static void heartbeat_task(void *arg)
             shared->cpu[AMP_CPU_ID].peer_seen = g_peer_heartbeat;
         }
 #if AMP_CPU_ID == 0
+        cpu0_trace_drain();
+#if CPU0_MB_STARTUP_TRACE
+        if (g_local_heartbeat % 10U == 0U) cpu0_mb_startup_report();
+#endif
         if ((g_local_heartbeat % 100U) == 0U) {
             xil_printf("[AMP CPU0] heartbeat=%u CPU1=%u\r\n", (unsigned)g_local_heartbeat, (unsigned)g_peer_heartbeat);
             cpu0_spectrum_report_fault();

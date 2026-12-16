@@ -1195,6 +1195,15 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
             (iRegIndex + i == 52U && value && g_weight_cal_status == WEIGHT_CAL_RUNNING))
           return MB_ETIMEDOUT;
       }
+#if CPU0_EEPROM_JOURNAL
+      {
+        u16 words[CPU0_MODBUS_PARAM_COUNT];
+        for (unsigned i = 0; i < usNRegs; ++i)
+          words[i] = ((u16)pucRegBuffer[2*i] << 8) | pucRegBuffer[2*i+1];
+        if (cpu0_write_params(iRegIndex, words, usNRegs) != XST_SUCCESS) return MB_EIO;
+        g_usLastEEPROMIndex = iRegIndex + usNRegs - 1U;
+      }
+#else
       while (usNRegs > 0) {
         u16 value = (u16)*pucRegBuffer++ << 8;
         value |= *pucRegBuffer++;
@@ -1203,6 +1212,7 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
         iRegIndex++;
         usNRegs--;
       }
+#endif
       break;
     }
   } else if ((usAddress >= S_REG_SPECTRUM_START) &&

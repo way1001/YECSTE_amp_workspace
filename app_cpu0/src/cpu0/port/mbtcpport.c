@@ -14,6 +14,7 @@
 #include "port.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "cpu0_storage_trace.h"
 
 /* ----------------------- lwIP includes ------------------------------------*/
 #include "lwip/tcp.h"
@@ -113,6 +114,50 @@ static struct tcp_pcb *xMasterTpcb = NULL;
 static UCHAR active_frame[MB_POOL_BLOCK_SIZE];
 static int active_client = -1;
 static uint32_t active_generation;
+#if CPU0_MB_STARTUP_TRACE
+/* Updates run under the lwIP core lock. The CPU0 heartbeat copies counters
+ * with scheduling disabled, then prints without holding either lock. */
+static struct MbStartup {
+    TickType_t start;
+    unsigned listening, accepts, closes, rx_bytes, refused, frames, taken;
+    unsigned queued, tx_bytes, ack_bytes, output_errors, write_errors;
+    unsigned first_accept, first_rx, first_tx, first_ack, tid, fc, port;
+} mb_start;
+static unsigned mb_next_report, mb_first_stage;
+
+static unsigned mb_elapsed_ms(void)
+{
+    return (xTaskGetTickCount() - mb_start.start) * portTICK_PERIOD_MS;
+}
+
+void cpu0_mb_startup_report(void)
+{
+    taskENTER_CRITICAL();
+    unsigned now = mb_elapsed_ms();
+    if (!mb_start.listening || now < mb_next_report || mb_next_report > 120000U) {
+        taskEXIT_CRITICAL();
+        return;
+    }
+    mb_next_report = (now / 5000U + 1U) * 5000U;
+    struct MbStartup s = mb_start;
+    unsigned stage = s.ack_bytes ? 4 : s.queued ? 3 : s.rx_bytes ? 2 : s.accepts ? 1 : 0;
+    int first_changed = stage != mb_first_stage;
+    mb_first_stage = stage;
+    taskEXIT_CRITICAL();
+    xil_printf("[MB START] ms=%u open=%u close=%u port=%u rxB=%u busy=%u frames=%u taken=%u queued=%u txB=%u ackB=%u writeErr=%u outErr=%u tid=%u FC%02u\r\n",
+               now, s.accepts, s.closes, s.port, s.rx_bytes, s.refused, s.frames,
+               s.taken, s.queued, s.tx_bytes, s.ack_bytes, s.write_errors,
+               s.output_errors, s.tid, s.fc);
+    if (first_changed) {
+        xil_printf("[MB FIRST] accept_ms=%u rx_ms=%u tx_ms=%u ack_ms=%u\r\n",
+                   s.first_accept, s.first_rx, s.first_tx, s.first_ack);
+    }
+}
+#endif
+#if CPU0_MODBUS_TIMING
+static TickType_t ready_tick[MB_TCP_MAX_CLIENTS], dispatch_tick;
+static Cpu0Trace request_trace;
+#endif
 
 /* ----------------------- Functions Declaration ---------------------*/
 // 全局函数（供其他文件调用）
@@ -269,6 +314,10 @@ static BOOL xMBTCPPortInitLocked(USHORT ucTCPPort)
 
     // 注册连接接受回调
     tcp_accept(xMasterTpcb, prvMBTCPClientAccept);
+#if CPU0_MB_STARTUP_TRACE
+    mb_start = (struct MbStartup){.start=xTaskGetTickCount(), .listening=1};
+    mb_next_report = mb_first_stage = 0;
+#endif
     xil_printf("MBTCP: Server started on port %d (WiFi adapter mode)\n", ucTCPPort);
     return TRUE;
 }
@@ -363,6 +412,10 @@ static err_t prvMBTCPClientAccept(void *arg, struct tcp_pcb *newpcb, err_t err)
     xClients[xFreeIndex].usTransactionId = 0;
     ip_addr_copy(xClients[xFreeIndex].remote_ip, newpcb->remote_ip);
     xClients[xFreeIndex].remote_port = newpcb->remote_port;
+#if CPU0_MB_STARTUP_TRACE
+    if (!mb_start.accepts++) mb_start.first_accept = mb_elapsed_ms();
+    mb_start.port = newpcb->remote_port;
+#endif
 
     // 注册TCP回调函数
     tcp_arg(newpcb, (void *)(uintptr_t)xFreeIndex);
@@ -418,6 +471,14 @@ static void prvMBTCPAssembleRequest(int index)
             client->usTransactionId = ((USHORT)frame[0] << 8) | frame[1];
             client->rx_used = 0;
             client->bFrameProcessed = FALSE;
+#if CPU0_MODBUS_TIMING
+            ready_tick[index] = xTaskGetTickCount();
+#endif
+#if CPU0_MB_STARTUP_TRACE
+            ++mb_start.frames;
+            mb_start.tid = client->usTransactionId;
+            mb_start.fc = frame[MB_TCP_FUNC];
+#endif
             client->bFrameReady = TRUE;
         }
     }
@@ -436,9 +497,17 @@ static err_t prvMBTCPClientRecv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p,
         prvMBTCPClientCleanup(index);
         return ERR_ABRT;
     }
-    if (err != ERR_OK || client->tpcb != tpcb || client->rx != NULL)
+    if (err != ERR_OK || client->tpcb != tpcb || client->rx != NULL) {
+#if CPU0_MB_STARTUP_TRACE
+        ++mb_start.refused;
+#endif
         return ERR_MEM;
+    }
 
+#if CPU0_MB_STARTUP_TRACE
+    if (!mb_start.rx_bytes) mb_start.first_rx = mb_elapsed_ms();
+    mb_start.rx_bytes += p->tot_len;
+#endif
     client->rx = p;
     client->rx_offset = 0;
     client->xLastActiveTime = xTaskGetTickCount();
@@ -469,6 +538,10 @@ static err_t prvMBTCPClientSent(void *arg, struct tcp_pcb *tpcb, uint16_t len)
     taskENTER_CRITICAL();
     if (xClients[xClientIndex].bResponsePending)
     {
+#if CPU0_MB_STARTUP_TRACE
+        if (!mb_start.ack_bytes) mb_start.first_ack = mb_elapsed_ms();
+        mb_start.ack_bytes += len;
+#endif
         xClients[xClientIndex].pendingAckBytes =
             len < xClients[xClientIndex].pendingAckBytes
                 ? xClients[xClientIndex].pendingAckBytes - len : 0U;
@@ -492,6 +565,9 @@ static err_t prvMBTCPClientSent(void *arg, struct tcp_pcb *tpcb, uint16_t len)
 // 连接清理函数（新增bForce参数：强制清理，忽略未发送响应）
 static void prvMBTCPClientCleanup(int clientIndex)
 {
+#if CPU0_MB_STARTUP_TRACE
+    if (xClients[clientIndex].bConnected) ++mb_start.closes;
+#endif
     struct tcp_pcb *tpcb = xClients[clientIndex].tpcb;
     xClients[clientIndex].tpcb = NULL;
     if (tpcb != NULL) {
@@ -541,7 +617,21 @@ BOOL xMBTCPPortGetRequest(UCHAR **ppucMBTCPFrame, USHORT *usTCPLength)
         next_client = (i + 1U) % MB_TCP_MAX_CLIENTS;
         active_client = (int)i;
         active_generation = client->generation;
+#if CPU0_MODBUS_TIMING
+        dispatch_tick = xTaskGetTickCount();
+        request_trace = (Cpu0Trace){
+            .wait_ms = (dispatch_tick - ready_tick[i]) * portTICK_PERIOD_MS,
+            .seq = client->usTransactionId, .fc = active_frame[MB_TCP_FUNC]
+        };
+        if (client->usLength >= 12) {
+            request_trace.index = ((unsigned)active_frame[8] << 8) | active_frame[9];
+            request_trace.count = ((unsigned)active_frame[10] << 8) | active_frame[11];
+        }
+#endif
         client->bFrameProcessed = TRUE;
+#if CPU0_MB_STARTUP_TRACE
+        ++mb_start.taken;
+#endif
         UNLOCK_TCPIP_CORE();
         return TRUE;
     }
@@ -550,7 +640,7 @@ BOOL xMBTCPPortGetRequest(UCHAR **ppucMBTCPFrame, USHORT *usTCPLength)
 }
 
 // 发送Modbus响应（优化发送逻辑，解决缓冲区堆积问题）
-BOOL xMBTCPPortSendResponse(const UCHAR *pucMBTCPFrame, USHORT usTCPLength)
+static BOOL send_response(const UCHAR *pucMBTCPFrame, USHORT usTCPLength)
 {
     int index = active_client;
     active_client = -1;
@@ -574,11 +664,20 @@ BOOL xMBTCPPortSendResponse(const UCHAR *pucMBTCPFrame, USHORT usTCPLength)
             client->bFrameReady = FALSE;
             client->bFrameProcessed = FALSE;
             client->xLastActiveTime = xTaskGetTickCount();
+#if CPU0_MB_STARTUP_TRACE
+            if (!mb_start.queued++) mb_start.first_tx = mb_elapsed_ms();
+            mb_start.tx_bytes += usTCPLength;
+            if (tcp_output(tpcb) != ERR_OK) ++mb_start.output_errors;
+#else
             tcp_output(tpcb);
+#endif
             prvMBTCPAssembleRequest(index);
             UNLOCK_TCPIP_CORE();
             return TRUE;
         }
+#if CPU0_MB_STARTUP_TRACE
+        ++mb_start.write_errors;
+#endif
         UNLOCK_TCPIP_CORE();
         if (result != ERR_MEM)
             break;
@@ -587,11 +686,27 @@ BOOL xMBTCPPortSendResponse(const UCHAR *pucMBTCPFrame, USHORT usTCPLength)
 
     LOCK_TCPIP_CORE();
     if (xClients[index].generation == active_generation && xClients[index].tpcb != NULL) {
-        xil_printf("MBTCP: Client %d send failed, closing connection\r\n", index);
         prvMBTCPClientCleanup(index);
     }
     UNLOCK_TCPIP_CORE();
     return FALSE;
+}
+
+BOOL xMBTCPPortSendResponse(const UCHAR *frame, USHORT length)
+{
+    BOOL sent = send_response(frame, length);
+#if CPU0_MODBUS_TIMING
+    /* One eMBPoll task dispatches and responds. Capture fields before the
+       protocol handler overwrites the original request with its response. */
+    request_trace.ms = (xTaskGetTickCount() - dispatch_tick) * portTICK_PERIOD_MS;
+    int exception = length > MB_TCP_FUNC && (frame[MB_TCP_FUNC] & 0x80U);
+    if (request_trace.fc && (!sent || exception || request_trace.fc == 6 ||
+        request_trace.fc == 16 || request_trace.ms + request_trace.wait_ms >= CPU0_MB_SLOW_MS)) {
+        request_trace.status = !sent ? "send_failed" : exception ? "exception" : "queued";
+        cpu0_trace_push(&request_trace);
+    }
+#endif
+    return sent;
 }
 
 /* ----------------------- Status Print & Housekeeping -----------------------*/

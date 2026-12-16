@@ -1,6 +1,11 @@
 #ifndef CPU0_EEPROM_PARAMS_H
 #define CPU0_EEPROM_PARAMS_H
 
+/* Enable for the entire CPU0 target only after reserving 0x1e00..0x1fff. */
+#ifndef CPU0_EEPROM_JOURNAL
+#define CPU0_EEPROM_JOURNAL 1
+#endif
+
 /* EEPROM address mapping for these mechanical parameters is pending. */
 #define CPU0_FIXED_ROLLERS_TRATIO 0U
 #define CPU0_FIXED_ROLLERS_DIAMETER 0U

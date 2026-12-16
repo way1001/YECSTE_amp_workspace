@@ -8,6 +8,16 @@
 #include "semphr.h"
 #include "xil_exception.h"
 #include "xil_printf.h"
+#include "cpu0_storage_trace.h"
+#if CPU0_EEPROM_LOG && CPU0_EEPROM_TIMING
+#define PARAM_COUNT_IO(addr, field) do { \
+    unsigned a_ = (addr); \
+    if ((a_ >= 0x1000U && a_ < 0x1090U) || (a_ >= 0x1e00U && a_ < 0x2000U)) \
+        ++cpu0_param_io.field; \
+} while (0)
+#else
+#define PARAM_COUNT_IO(addr, field) ((void)0)
+#endif
 #ifdef SDT
 #include "xinterrupt_wrap.h"
 #endif
@@ -326,6 +336,7 @@ static int eeprom_send(u8 *buffer, u16 byte_count)
         if (!XIic_IsIicBusy(&IicInstance)) {
             if (IicInstance.Stats.TxErrors != 0U) {
                 /* The EEPROM can NACK while its previous page is being written. */
+                PARAM_COUNT_IO(((unsigned)buffer[0] << 8) | buffer[1], retries);
                 IicInstance.Stats.TxErrors = 0U;
                 TransmitComplete = 1U;
                 if (XIic_Start(&IicInstance) != XST_SUCCESS ||
@@ -348,24 +359,28 @@ int EepromWriteData(u8 *buffer, u16 byte_count)
         byte_count > sizeof(AddressType) + PAGE_SIZE) return XST_FAILURE;
     AddressType address = ((u16)buffer[0] << 8) | buffer[1];
     u16 length = byte_count - sizeof(AddressType);
-    if (address % PAGE_SIZE + length > PAGE_SIZE || !g_eeprom_mutex ||
+    if ((unsigned)address + length > 8192U ||
+        address % PAGE_SIZE + length > PAGE_SIZE || !g_eeprom_mutex ||
         xSemaphoreTake(g_eeprom_mutex, EEPROM_TIMEOUT_TICKS) != pdTRUE)
         return XST_FAILURE;
 
     /* Compare the device, not a RAM mirror that may hold a temporary override.
        Keep the bus lock through the write-cycle ACK poll and verification. */
     /* Keep flag writes one byte wide, but use the legacy two-byte IIC read. */
-    u16 read_length = (address == 2U && length == 1U) ? 2U : length;
+    u16 read_length = (length == 1U && address < 8191U) ? 2U : length;
     u8 previous[PAGE_SIZE];
     int result = eeprom_read_locked(address, previous, read_length);
     const u8 *payload = buffer + sizeof(AddressType);
     if (result == XST_SUCCESS && memcmp(previous, payload, length) != 0) {
+        PARAM_COUNT_IO(address, writes);
         result = eeprom_send(buffer, byte_count);
         if (result == XST_SUCCESS) {
             result = eeprom_read_locked(address, previous, read_length);
             if (result == XST_SUCCESS && memcmp(previous, payload, length) != 0)
                 result = XST_FAILURE;
         }
+    } else if (result == XST_SUCCESS) {
+        PARAM_COUNT_IO(address, skipped);
     }
     if (result != XST_SUCCESS) XIic_Reset(&IicInstance);
     xSemaphoreGive(g_eeprom_mutex);
@@ -386,6 +401,7 @@ int EepromWriteData(u8 *buffer, u16 byte_count)
 ******************************************************************************/
 static int eeprom_read_locked(AddressType address, u8 *buffer, u16 byte_count)
 {
+    PARAM_COUNT_IO(address, reads);
     u8 pointer[sizeof(AddressType)] = {(u8)(address >> 8), (u8)address};
     int result = eeprom_send(pointer, sizeof(pointer));
     if (result == XST_SUCCESS) {
@@ -408,7 +424,8 @@ static int eeprom_read_locked(AddressType address, u8 *buffer, u16 byte_count)
 
 int EepromReadData(AddressType address, u8 *buffer, u16 byte_count)
 {
-    if (!buffer || !byte_count || !g_eeprom_mutex ||
+    if (!buffer || !byte_count || (unsigned)address + byte_count > 8192U ||
+        !g_eeprom_mutex ||
         xSemaphoreTake(g_eeprom_mutex, EEPROM_TIMEOUT_TICKS) != pdTRUE)
         return XST_FAILURE;
     int result = eeprom_read_locked(address, buffer, byte_count);

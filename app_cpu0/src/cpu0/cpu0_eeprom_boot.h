@@ -36,13 +36,16 @@ static uint8_t boot_default_byte(unsigned pos)
     return (uint8_t)(cpu0_factory_defaults[pos / 2] >> (8 * (pos % 2)));
 }
 
+static uint8_t boot_initial_flag, boot_provisioned;
 static const char *boot_load_image(uint8_t *image)
 {
     uint8_t flag, check, second[BOOT_BYTES];
+    boot_provisioned = 0;
     if (!boot_read(&flag, image) || !boot_read(&check, second))
         return "read failed";
     if (flag != check || memcmp(image, second, BOOT_BYTES))
         return "unstable reads";
+    boot_initial_flag = flag;
 
     unsigned prefix = 0;
     while (prefix < BOOT_BYTES && image[prefix] == boot_default_byte(prefix))
@@ -72,6 +75,7 @@ static const char *boot_load_image(uint8_t *image)
         if (!boot_mark(BOOT_READY) || !boot_read(&check, second) ||
             check != BOOT_READY || memcmp(image, second, BOOT_BYTES))
             return "commit verification failed";
+        boot_provisioned = 1;
         return NULL;
     }
 
