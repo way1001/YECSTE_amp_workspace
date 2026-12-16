@@ -13,7 +13,8 @@ static inline uint32_t amp_next_publish_seq(uint32_t current)
     return next != 0U ? next : 2U;
 }
 /* Independent diagnostics, outside the v9 command/status ranges. */
-#define AMP_TIMING_ABI 0x544D0002U
+#define AMP_TIMING_ABI 0x544D0003U
+enum { AMP_NET_BEFORE, AMP_NET_PHY, AMP_NET_DONE, AMP_NET_FAILED };
 #define AMP_BOOT_CYCLES 100U
 #define AMP_PERIOD_LOW_US 900U
 #define AMP_PERIOD_HIGH_US 1100U
@@ -25,12 +26,15 @@ typedef struct {
     uint32_t run_max_us, run_min_period_us, run_max_period_us, run_overruns;
     uint32_t short_periods, long_periods, period_streak_max;
     uint32_t command_seen, command_wait_cycles, startup_stale, post_command_stale;
+    uint32_t session, first_cmd_seq, max_gap_us, gap_cycles;
+    uint32_t stale_cycle, stale_phase, stale_seq, recover_cycle, recover_seq;
+    uint32_t run_stale, run_gap_us;
 } AmpTiming;
 typedef struct {
     uint32_t guard;
     AmpTiming sample;
 } AmpTimingBlock;
-_Static_assert(sizeof(AmpTimingBlock) == 104U, "timing ABI");
+_Static_assert(sizeof(AmpTimingBlock) == 148U, "timing ABI");
 static inline volatile AmpTimingBlock *amp_timing(void)
 {
     return (volatile AmpTimingBlock *)(uintptr_t)(AMP_SHARED_BASE + 0x300U);
@@ -40,7 +44,8 @@ typedef struct {
   volatile uint32_t magic, heartbeat, peer_seen, error;
   volatile uint32_t ecat_init, ecat_cycles, ecat_last_us, ecat_max_us, ecat_stage;
   volatile uint32_t fifo_diag_seq, fifo_diag_kind, fifo_diag_pulses, fifo_diag_dt_us;
-  uint32_t reserved[3];
+  /* CPU0 session challenge and CPU1 echo. No control decisions use these. */
+  volatile uint32_t session, net_phase, exchange_ready;
 } AmpSlot;
 typedef struct { AmpSlot cpu[2]; } AmpShared;
 _Static_assert(sizeof(AmpSlot) == 64, "slot ABI");

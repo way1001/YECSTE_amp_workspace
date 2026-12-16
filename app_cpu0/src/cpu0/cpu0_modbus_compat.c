@@ -11,6 +11,7 @@
 #include "cpu0_ch1_rt_dma.h"
 #include "cpu0_quality_snapshot.h"
 #include "cpu0_realtime_snapshot.h"
+#include "cpu0_amp_diag.h"
 #define CPU0_MODBUS_COMPAT_DEFINE
 #include "cpu0_modbus_compat.h"
 #include "modbus/user_mb_app.h"
@@ -22,6 +23,7 @@ extern u16 ZeroVoltage;
 static uint32_t g_last_quality_sample_sequence;
 /* Single writer: data bridge. Excludes unrelated Web/Modbus reads. */
 volatile uint32_t g_bridge_reads, g_bridge_read_fail, g_bridge_fail_peak;
+volatile Cpu0BridgeDiag cpu0_bridge_diag;
 uint32_t g_cpu0_quality_alarm_bits;
 static TickType_t g_last_quality_frame_tick;
 static volatile TickType_t front_sample_tick;
@@ -905,6 +907,12 @@ void cpu0_modbus_compat_update(void)
     Cpu0RealtimeSnapshot latest;
     TickType_t now = xTaskGetTickCount();
     int runtime_read_ok = cpu0_realtime_snapshot_read(&latest);
+    volatile AmpSlot *local = &amp_shared()->cpu[0];
+    bridge_observe(&cpu0_bridge_diag, now, runtime_read_ok,
+                   runtime_read_ok ? latest.status_sequence : 0U,
+                   runtime_read_ok && latest.session == local->session);
+    if (cpu0_bridge_diag.first_seq && !local->exchange_ready)
+        local->exchange_ready = 1U;
     static uint32_t consecutive_fail;
     if (runtime_seen || runtime_read_ok) ++g_bridge_reads;
     if (!runtime_seen || runtime_read_ok) {

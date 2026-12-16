@@ -8,6 +8,7 @@
 #include "xil_io.h"
 #include "cpu0_eeprom_params.h"
 #include "cpu0_storage_trace.h"
+#include "cpu0_amp_diag.h"
 #include "cpu1_ecat_snapshot.h"
 #include "eeprom.h"
 #include "cpu0_ch1_rt_dma.h"
@@ -120,6 +121,29 @@ static void report_fifo_once(void)
                (unsigned)version, (unsigned)seq, (unsigned)deadzone);
 }
 
+static void report_bridge(void)
+{
+    taskENTER_CRITICAL();
+    Cpu0BridgeDiag d = cpu0_bridge_diag;
+    uint32_t phy_start = cpu0_phy_start, phy_end = cpu0_phy_end;
+    uint32_t phase = amp_shared()->cpu[0].net_phase;
+    taskEXIT_CRITICAL();
+    uint32_t until = d.first_seq ? d.first_status : xTaskGetTickCount();
+    xil_printf("[AMP START] session=%u confirmed=%u publish_ms=%u first_status_seq=%u wait_ms=%u pre_ok=%u pre_seq=%u pre_fail=%u\r\n",
+               (unsigned)amp_shared()->cpu[0].session, (unsigned)(d.first_seq != 0U),
+               (unsigned)(d.first_publish * portTICK_PERIOD_MS), (unsigned)d.first_seq,
+               (unsigned)((until - d.first_publish) * portTICK_PERIOD_MS),
+               (unsigned)d.pre_ok, (unsigned)d.pre_seq, (unsigned)d.pre_fail);
+    xil_printf("[AMP NET] phase=%u phy_ms=%u..%u publish_gap_ms=%u at_ms=%u\r\n",
+               (unsigned)phase, (unsigned)(phy_start * portTICK_PERIOD_MS),
+               (unsigned)(phy_end * portTICK_PERIOD_MS),
+               (unsigned)(d.max_publish_gap * portTICK_PERIOD_MS),
+               (unsigned)(d.gap_start * portTICK_PERIOD_MS));
+    if (d.first_seq)
+        xil_printf("[AMP RUN] bridge_fail=%u/%u peak=%u\r\n",
+                   (unsigned)d.failures, (unsigned)d.reads, (unsigned)d.peak);
+}
+
 /* Called only by the low-priority 10 s heartbeat. Never wait for CPU1. */
 static void report_timing(void)
 {
@@ -127,15 +151,23 @@ static void report_timing(void)
     static uint32_t last_peak, quiet;
     volatile AmpTimingBlock *block = amp_timing();
     uint32_t guard = block->guard;
-    if (guard & 1U) return;
+    if (guard & 1U) {
+        report_bridge();
+        return;
+    }
     amp_barrier();
     AmpTiming t = block->sample;
     amp_barrier();
-    if (guard != block->guard || t.version != AMP_TIMING_ABI) return;
+    if (guard != block->guard || t.version != AMP_TIMING_ABI ||
+        t.session != amp_shared()->cpu[0].session) {
+        report_bridge();
+        return;
+    }
     report_fifo_once();
 
     uint32_t peak = g_bridge_fail_peak;
     int changed = t.overruns != previous.overruns ||
+                  t.recover_cycle != previous.recover_cycle ||
                   t.short_periods != previous.short_periods ||
                   t.long_periods != previous.long_periods ||
                   t.command_seen != previous.command_seen ||
@@ -152,6 +184,14 @@ static void report_timing(void)
     }
     previous = t;
     last_peak = peak;
+    report_bridge();
+    xil_printf("[AMP CMD] first_seq=%u max_gap_us=%u gap_cycles=%u run_stale=%u run_gap_us=%u\r\n",
+               (unsigned)t.first_cmd_seq, (unsigned)t.max_gap_us, (unsigned)t.gap_cycles,
+               (unsigned)t.run_stale, (unsigned)t.run_gap_us);
+    if (t.stale_cycle)
+        xil_printf("[AMP STALE] cycle=%u phase=%u last_seq=%u recover_cycle=%u recover_seq=%u\r\n",
+                   (unsigned)t.stale_cycle, (unsigned)t.stale_phase, (unsigned)t.stale_seq,
+                   (unsigned)t.recover_cycle, (unsigned)t.recover_seq);
     xil_printf("[ECAT] cycles=%u exec_us=%u max=%u period_us=%u..%u over=%u fifo_us=%u pdo_maps=%u stale=%u bridge_fail=%u/%u peak=%u\r\n",
                (unsigned)t.cycles, (unsigned)t.last_us, (unsigned)t.max_us,
                (unsigned)t.period_min_us, (unsigned)t.period_max_us,
@@ -174,9 +214,11 @@ static void cpu0_data_bridge_task(void *arg)
     (void)arg;
     /* Only this task publishes commands, after EEPROM and DMA are ready. */
     cpu0_publish_command();
+    cpu0_bridge_diag.first_publish = cpu0_bridge_diag.last_publish = xTaskGetTickCount();
     for (;;) {
         cpu0_modbus_compat_update();
         cpu0_publish_command();
+        bridge_published(&cpu0_bridge_diag, xTaskGetTickCount());
         vTaskDelay(pdMS_TO_TICKS(1));
     }
 }
@@ -243,7 +285,7 @@ static void heartbeat_task(void *arg)
             xil_printf("[AMP CPU0] heartbeat=%u CPU1=%u\r\n", (unsigned)g_local_heartbeat, (unsigned)g_peer_heartbeat);
             cpu0_spectrum_report_fault();
             cpu0_rt_report_fault();
-            if (shared->cpu[1].magic == AMP_MAGIC) report_timing();
+            report_timing();
             static uint32_t last_fifo_diag_seq;
             uint32_t sequence = shared->cpu[1].fifo_diag_seq;
             if (sequence == 0U) {
@@ -274,6 +316,13 @@ int main(void)
 #if AMP_CPU_ID == 0
     /* Discard retained commands on both debugger and flash starts. */
     *cpu1_command_guard() = 1U;
+    amp_barrier();
+    volatile AmpSlot *local = &amp_shared()->cpu[0];
+    uint32_t session = amp_next_publish_seq(local->session);
+    if (session == amp_shared()->cpu[1].session) session = amp_next_publish_seq(session);
+    local->net_phase = AMP_NET_BEFORE;
+    local->exchange_ready = 0U;
+    local->session = session;
     amp_barrier();
     if (cpu0_is_qspi_boot()) {
         /* CPU1 is still parked. Discard heartbeat state left by a prior boot. */

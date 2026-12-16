@@ -49,6 +49,7 @@ void cpu1_ecat_task(void *argument)
     (void)argument;
     volatile AmpShared *shared = amp_shared();
     volatile AmpSlot *slot = &shared->cpu[1];
+    slot->session = 0U;
     volatile Cpu1ControlStatus *status = cpu1_status_snapshot();
     uint32_t init_status = 0U;
     AmpTiming timing = {0};
@@ -127,7 +128,13 @@ void cpu1_ecat_task(void *argument)
         status->sequence = status_sequence | 1U;
 
         /* CPU1 的应用 MainLoop 可能首次创建 FIFO，必须先同步 CPU0 参数。 */
-        int applied = cpu1_params_sync();
+        uint32_t session = shared->cpu[0].session;
+        amp_barrier();
+        uint32_t applied = cpu1_params_sync();
+        if (applied && session != timing.session) {
+            timing.session = session;
+            slot->session = session; /* Published under the status guard. */
+        }
         if (MainLoop) {
             MainLoop();
         }
@@ -201,7 +208,10 @@ void cpu1_ecat_task(void *argument)
         slot->ecat_stage = 6U;
         amp_barrier();
         if (elapsed > 1000U) ++timing.overruns;
-        cpu1_timing_record(&timing, &phases, period, elapsed, applied, g_command_stale_count);
+        cpu1_timing_record(&timing, &phases, period, elapsed, applied != 0U, g_command_stale_count);
+        cpu1_command_timing(&timing, &phases, start, slot->ecat_cycles,
+                            applied, g_command_stale_count, shared->cpu[0].net_phase,
+                            shared->cpu[0].exchange_ready != 0U);
         if (++report_cycles == 100U) {
             report_cycles = 0U;
             timing.cycles = slot->ecat_cycles;

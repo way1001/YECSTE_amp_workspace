@@ -3,6 +3,9 @@
 #include "event_groups.h"
 
 #include "lwip_tcp_task.h"
+#include "amp_shared.h"
+#include "cpu0_amp_diag.h"
+volatile uint32_t cpu0_phy_start, cpu0_phy_end;
 #include "lwip/init.h"
 #include "lwip/tcp.h"
 #include "lwip/netif.h"
@@ -524,12 +527,18 @@ if (mask != 0x00000000 && mask != 0xFFFFFFFF) {
     }
 
     xil_printf("[LWIP] Starting GEM/PHY setup at 100 Mbps\r\n");
+    cpu0_phy_start = xTaskGetTickCount();
+    amp_shared()->cpu[0].net_phase = AMP_NET_PHY;
     if (!xemac_add(&server_netif, &ipaddr, &netmask, &gw,
                    mac, XPAR_XEMACPS_0_BASEADDR)) {
+        cpu0_phy_end = xTaskGetTickCount();
+        amp_shared()->cpu[0].net_phase = AMP_NET_FAILED;
         xil_printf("ERROR: xemac_add failed\r\n");
         vTaskDelete(NULL);
         return;
     }
+    cpu0_phy_end = xTaskGetTickCount();
+    amp_shared()->cpu[0].net_phase = AMP_NET_DONE;
     xil_printf("[LWIP] GEM/PHY setup complete\r\n");
     netif_set_default(&server_netif);
     netif_set_up(&server_netif);

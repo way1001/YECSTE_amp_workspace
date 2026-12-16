@@ -20,6 +20,7 @@ int cpu0_realtime_snapshot_read(Cpu0RealtimeSnapshot *out)
     amp_barrier();
     version = status->version;
     out->status_sequence = sequence_before;
+    out->session = amp_shared()->cpu[1].session;
     out->primary_speed_milli = status->primary_speed_milli;
     out->secondary_speed_milli = status->secondary_speed_milli;
     out->thickness_raw = status->thickness_raw;

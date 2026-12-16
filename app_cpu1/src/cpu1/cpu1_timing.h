@@ -4,7 +4,43 @@
 
 typedef struct {
     uint32_t boot_cycles, streak;
+    uint32_t last_cmd_us, last_cmd_seq, last_stale, run_started;
 } Cpu1TimingState;
+
+/* Use cycle start timestamps, not CPU0 ticks. The first command observed
+   after both directions and GEM are ready starts a separate gap baseline. */
+static inline void cpu1_command_timing(AmpTiming *t, Cpu1TimingState *s,
+    uint32_t now, uint32_t cycle, uint32_t seq, uint32_t stale,
+    uint32_t phase, int ready)
+{
+    if (stale != s->last_stale) {
+        s->last_stale = stale;
+        if (!t->stale_cycle) {
+            t->stale_cycle = cycle;
+            t->stale_phase = phase;
+            t->stale_seq = s->last_cmd_seq;
+        }
+        if (s->run_started) ++t->run_stale;
+    }
+    if (s->last_cmd_seq) {
+        uint32_t gap = now - s->last_cmd_us;
+        if (gap > t->max_gap_us) t->max_gap_us = gap;
+        if (s->run_started && gap > t->run_gap_us) t->run_gap_us = gap;
+    }
+    if (!seq) {
+        if (t->gap_cycles != UINT32_MAX) ++t->gap_cycles;
+        return;
+    }
+    if (!t->first_cmd_seq) t->first_cmd_seq = seq;
+    if (t->stale_cycle && !t->recover_cycle) {
+        t->recover_cycle = cycle;
+        t->recover_seq = seq;
+    }
+    if (ready && phase == AMP_NET_DONE) s->run_started = 1U;
+    s->last_cmd_seq = seq;
+    s->last_cmd_us = now;
+    t->gap_cycles = 0U;
+}
 
 /* Attribute a period to the iteration that just started. Saturating the boot
    counter prevents a second startup window when the total cycle count wraps. */

@@ -22,7 +22,7 @@ uint32_t g_cpu1_trial_deadzone_mm;
 uint32_t g_cpu1_quality_alarm_bits;
 extern u16 StartCompCoeff, StopCompCoeff, FirstStageStartCompCoeff, InchingCompCoeff, CreepCompCoeff, TGMinSpeed, DValue;
 
-int cpu1_params_sync(void)
+uint32_t cpu1_params_sync(void)
 {
     static uint32_t last_sequence;
     Cpu1ControlCommand command;
@@ -125,7 +125,7 @@ int cpu1_params_sync(void)
         if ((command.speed_cal_options & 0xffffU) != 0U)
             g_cpu1_calibration_status = CPU1_CALIB_RUNNING;
     }
-    return 1;
+    return command.sequence;
 }
 
 

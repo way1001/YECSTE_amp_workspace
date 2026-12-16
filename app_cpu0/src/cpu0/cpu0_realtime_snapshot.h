@@ -18,6 +18,7 @@ typedef struct {
     uint32_t tg_measured_um;
     float ecat_compensated_thickness_um;
     uint32_t status_sequence;
+    uint32_t session;
 } Cpu0RealtimeSnapshot;
 
 int cpu0_realtime_snapshot_read(Cpu0RealtimeSnapshot *out);
