@@ -45,7 +45,7 @@ typedef struct {
   volatile uint32_t ecat_init, ecat_cycles, ecat_last_us, ecat_max_us,
       ecat_stage;
   volatile uint32_t fifo_diag_seq, fifo_diag_kind, fifo_diag_pulses, fifo_diag_dt_us;
-  /* CPU0 session challenge and CPU1 echo. No control decisions use these. */
+  /* CPU0 session challenge and CPU1 echo. CPU0 accepts only matching status. */
   volatile uint32_t session, net_phase, exchange_ready;
 } AmpSlot;
 typedef struct {

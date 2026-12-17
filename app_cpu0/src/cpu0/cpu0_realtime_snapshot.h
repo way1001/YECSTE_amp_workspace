@@ -21,5 +21,8 @@ typedef struct {
     uint32_t session;
 } Cpu0RealtimeSnapshot;
 
+/* Only the bridge needs the diagnostic sequence of a rejected snapshot.
+   Neither API updates the business output on failure. */
+int cpu0_bridge_snapshot_read(Cpu0RealtimeSnapshot *out, uint32_t *observed_seq);
 int cpu0_realtime_snapshot_read(Cpu0RealtimeSnapshot *out);
 #endif

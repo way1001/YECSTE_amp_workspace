@@ -12,6 +12,7 @@
 #include "cpu0_quality_snapshot.h"
 #include "cpu0_realtime_snapshot.h"
 #include "cpu0_amp_diag.h"
+#include "cpu0_status_session.h"
 #define CPU0_MODBUS_COMPAT_DEFINE
 #include "cpu0_modbus_compat.h"
 #include "modbus/user_mb_app.h"
@@ -683,18 +684,13 @@ static void auto_dz_service(int runtime_valid, uint32_t frame, uint32_t distance
         return;
     }
 
-    volatile uint32_t *guard = cpu1_status_guard();
-    uint32_t before = *guard;
-    amp_barrier();
-    Cpu1ControlStatus status = *cpu1_status_snapshot();
-    amp_barrier();
-    if (!cpu1_snapshot_guard_valid(before, *guard) ||
-        status.version != CPU1_SNAPSHOT_VERSION) {
+    Cpu1ControlStatus status;
+    if (!cpu0_current_status_read(&status)) {
         if (auto_dz_wait_log_due())
-            xil_printf("[AutoDZ] waiting for CPU1 snapshot, ABI=%u expected=%u\r\n",
-                       (unsigned)status.version, (unsigned)CPU1_SNAPSHOT_VERSION);
+            xil_printf("[AutoDZ] waiting for current CPU1 snapshot\r\n");
         return;
     }
+    uint32_t before = status.sequence << 1U;
 
     if (g_dz_state == DZ_RESTORE) {
         if (!runtime_valid || before == g_dz_restore_guard ||
@@ -855,15 +851,10 @@ static void cpu0_export_quality(const Cpu0QualitySnapshot *q)
 
 void cpu0_modbus_compat_update(void)
 {
-    volatile Cpu1ControlStatus *status = cpu1_status_snapshot();
     if (!(saving & SAVE_SPEED) && g_calibration_status == CALIB_RUNNING) {
-        volatile uint32_t *guard = cpu1_status_guard();
-        uint32_t before = *guard;
-        amp_barrier();
-        Cpu1ControlStatus result = *status;
-        amp_barrier();
-        int status_valid = cpu1_snapshot_guard_valid(before, *guard) &&
-            result.version == CPU1_SNAPSHOT_VERSION;
+        Cpu1ControlStatus result;
+        int status_valid = cpu0_current_status_read(&result);
+        uint32_t before = status_valid ? result.sequence << 1U : 0U;
         if (g_speed_cal_pending_options != 0U) {
             taskENTER_CRITICAL();
             if (g_speed_cal_pending_options != 0U) {
@@ -906,16 +897,20 @@ void cpu0_modbus_compat_update(void)
     static uint8_t runtime_seen;
     Cpu0RealtimeSnapshot latest;
     TickType_t now = xTaskGetTickCount();
-    int runtime_read_ok = cpu0_realtime_snapshot_read(&latest);
+    uint32_t observed_seq;
+    int runtime_read_ok = cpu0_bridge_snapshot_read(&latest, &observed_seq);
     volatile AmpSlot *local = &amp_shared()->cpu[0];
-    bridge_observe(&cpu0_bridge_diag, now, runtime_read_ok,
-                   runtime_read_ok ? latest.status_sequence : 0U,
-                   runtime_read_ok && latest.session == local->session);
+    /* Legacy counters track reads including old sessions. Only the matched
+       snapshot can reach runtime, calibration, quality and Modbus mirrors. */
+    static uint8_t raw_seen;
+    int raw_ok = observed_seq != 0U;
+    if (raw_ok) raw_seen = 1U;
+    bridge_observe(&cpu0_bridge_diag, now, raw_ok, observed_seq, runtime_read_ok);
     if (cpu0_bridge_diag.first_seq && !local->exchange_ready)
         local->exchange_ready = 1U;
     static uint32_t consecutive_fail;
-    if (runtime_seen || runtime_read_ok) ++g_bridge_reads;
-    if (!runtime_seen || runtime_read_ok) {
+    if (raw_seen) ++g_bridge_reads;
+    if (!raw_seen || raw_ok) {
         consecutive_fail = 0U;
     } else {
         ++g_bridge_read_fail;
@@ -928,6 +923,7 @@ void cpu0_modbus_compat_update(void)
         runtime = latest;
         runtime_seen = 1U;
     }
+    if (runtime_seen && !cpu0_session_matches(amp_shared()->cpu[1].session)) runtime_seen = 0U;
     int runtime_valid = runtime_seen && now - runtime_last_change < pdMS_TO_TICKS(100U);
     cpu0_ch1_rt_dma_service(runtime_valid && runtime.primary_speed_milli != 0U);
     /* Reuse the bridge freshness policy even if a request overlaps a CPU1 write. */

@@ -9,6 +9,7 @@
 #include "cpu0_eeprom_params.h"
 #include "cpu0_storage_trace.h"
 #include "cpu0_amp_diag.h"
+#include "cpu0_status_session.h"
 #include "cpu1_ecat_snapshot.h"
 #include "eeprom.h"
 #include "cpu0_ch1_rt_dma.h"
@@ -106,19 +107,11 @@ static void report_fifo_once(void)
 {
     static int reported;
     if (reported) return;
-    volatile Cpu1ControlStatus *status = cpu1_status_snapshot();
-    uint32_t before = *cpu1_status_guard();
-    if (!before || (before & 1U)) return;
-    amp_barrier();
-    uint32_t version = status->version;
-    uint32_t seq = status->sequence;
-    uint32_t deadzone = status->active_deadzone_mm;
-    amp_barrier();
-    if (!cpu1_snapshot_guard_valid(before, *cpu1_status_guard()) ||
-        version != CPU1_SNAPSHOT_VERSION || !seq || (seq & 1U) || !deadzone) return;
+    Cpu1ControlStatus status;
+    if (!cpu0_current_status_read(&status) || !status.active_deadzone_mm) return;
     reported = 1;
     xil_printf("[FIFO] CPU1 status_version=%u status_seq=%u active_deadzone_mm=%u\r\n",
-               (unsigned)version, (unsigned)seq, (unsigned)deadzone);
+               (unsigned)status.version, (unsigned)status.sequence, (unsigned)status.active_deadzone_mm);
 }
 
 static void report_bridge(void)

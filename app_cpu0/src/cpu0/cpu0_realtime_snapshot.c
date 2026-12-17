@@ -4,23 +4,41 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
-int cpu0_realtime_snapshot_read(Cpu0RealtimeSnapshot *out)
+#include "cpu0_status_session.h"
+
+/* A retained sequence may be readable for 100 ms. Keep its age separate
+   from the live session, even if CPU1 restarts with the same sequence. */
+typedef struct {
+    uint32_t session, sequence;
+    TickType_t changed;
+} SnapshotAge;
+
+int cpu0_bridge_snapshot_read(Cpu0RealtimeSnapshot *out, uint32_t *observed_seq)
 {
-    volatile Cpu1ControlStatus *status = cpu1_status_snapshot();
-    volatile uint32_t *guard = cpu1_status_guard();
-    uint32_t sequence_before;
-    uint32_t sequence_after;
-    uint32_t version;
-    uint32_t guard_before;
-    uint32_t guard_after;
-    if (out == 0) return 0;
-    guard_before = *guard;
-    if ((guard_before & 1U) != 0U) return 0;
-    sequence_before = status->sequence;
-    amp_barrier();
-    version = status->version;
-    out->status_sequence = sequence_before;
-    out->session = amp_shared()->cpu[1].session;
+    static SnapshotAge live, rejected;
+    Cpu1ControlStatus sample;
+    uint32_t echo;
+    if (observed_seq) *observed_seq = 0U;
+    if (!out || !cpu0_status_capture(&sample, &echo)) return 0;
+
+    int matched = cpu0_session_matches(echo);
+    SnapshotAge *age = matched ? &live : &rejected;
+    taskENTER_CRITICAL();
+    TickType_t now = xTaskGetTickCount();
+    if (age->sequence != sample.sequence || age->session != echo) {
+        age->session = echo;
+        age->sequence = sample.sequence;
+        age->changed = now;
+    }
+    int fresh = now - age->changed < pdMS_TO_TICKS(100U);
+    taskEXIT_CRITICAL();
+    if (!fresh) return 0;
+    if (observed_seq) *observed_seq = sample.sequence;
+    if (!matched) return 0;
+
+    const Cpu1ControlStatus *status = &sample;
+    out->status_sequence = sample.sequence;
+    out->session = echo;
     out->primary_speed_milli = status->primary_speed_milli;
     out->secondary_speed_milli = status->secondary_speed_milli;
     out->thickness_raw = status->thickness_raw;
@@ -35,22 +53,10 @@ int cpu0_realtime_snapshot_read(Cpu0RealtimeSnapshot *out)
     out->realtime_draft_ratio = status->realtime_draft_ratio;
     out->tg_measured_um = status->tg_measured_um;
     out->ecat_compensated_thickness_um = status->ecat_compensated_thickness_um;
-    amp_barrier();
-    sequence_after = status->sequence;
-    guard_after = *guard;
-    if (version != CPU1_SNAPSHOT_VERSION || sequence_before == 0U ||
-        sequence_before != sequence_after || (sequence_after & 1U) != 0U ||
-        !cpu1_snapshot_guard_valid(guard_before, guard_after)) return 0;
+    return 1;
+}
 
-    static uint32_t last_sequence;
-    static TickType_t last_update;
-    taskENTER_CRITICAL();
-    TickType_t now = xTaskGetTickCount();
-    if (last_sequence != sequence_before) {
-        last_sequence = sequence_before;
-        last_update = now;
-    }
-    int fresh = now - last_update < pdMS_TO_TICKS(100U);
-    taskEXIT_CRITICAL();
-    return fresh;
+int cpu0_realtime_snapshot_read(Cpu0RealtimeSnapshot *out)
+{
+    return cpu0_bridge_snapshot_read(out, NULL);
 }
