@@ -7,6 +7,7 @@
 #include "cpu1_control_runtime.h"
 #include "cpu1_params.h"
 #include "cpu1_timing.h"
+#include "cpu1_profile.h"
 #include "cpu1_sm_diag.h"
 #include "time_utils.h"
 #include "position_fifo.h"
@@ -274,6 +275,8 @@ void cpu1_ecat_task(void *argument)
             timing.cycles = slot->ecat_cycles;
             timing.last_us = elapsed;
             timing.max_us = slot->ecat_max_us;
+            uint32_t epoch = cpu1_profile_epoch;
+            timing.profile = cpu1_profile;
             timing.fifo_dt_us = g_fifo_actual_dt_us;
             timing.command_stale = g_command_stale_count;
             timing.pdo_maps = g_pdo_rx_sequence;
@@ -285,7 +288,10 @@ void cpu1_ecat_task(void *argument)
             timing.sm_disable_us = cpu1_sm_disable.max_us;
             timing.sm_disable_channel = cpu1_sm_disable.channel;
             timing.sm_disable_polls = cpu1_sm_disable.max_polls;
-            publish_timing(&timing);
+            if (epoch == cpu1_profile_epoch)
+                publish_timing(&timing);
+            else
+                report_cycles = 99U; /* Retry next cycle without waiting. */
         }
         vTaskDelayUntil(&last, pdMS_TO_TICKS(1));
     }

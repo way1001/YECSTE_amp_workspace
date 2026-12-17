@@ -136,6 +136,7 @@ V4.00 APPL 6: The main function was split in MainInit and MainLoop
 -----------------------------------------------------------------------------------------*/
 #include "ecatslv.h"
 #include "cpu1_sm_diag.h"
+#include "cpu1_profile.h"
 
 #define    _ECATAPPL_ 1
 #include "ecatappl.h"
@@ -457,6 +458,7 @@ UINT32 GetSystemTimeDelay(UINT32 u32StartTime)
 /*ECATCHANGE_END(V5.13) ECAT1*/
 void PDI_Isr(void)
 {
+    const uint32_t pdi_start = cpu1_profile_ticks();
     /*ECATCHANGE_START(V5.13) ECAT1*/
     BOOL SyncAcknowledgePending = FALSE;
 
@@ -569,11 +571,12 @@ void PDI_Isr(void)
     /*ECATCHANGE_END(V5.13) ECAT1*/
 
     COE_UpdateSyncErrorStatus();
-
+    cpu1_profile_end(AMP_PDI, pdi_start);
 }
 
 void Sync0_Isr(void)
 {
+    const uint32_t sync_start = cpu1_profile_ticks();
      Sync0WdCounter = 0;
 
     if(bDcSyncActive)
@@ -667,11 +670,12 @@ void Sync0_Isr(void)
     }
 
     COE_UpdateSyncErrorStatus();
-
+    cpu1_profile_end(AMP_SYNC0, sync_start);
 }
 
 void Sync1_Isr(void)
 {
+    const uint32_t sync_start = cpu1_profile_ticks();
     Sync1WdCounter = 0;
 
     /*ECATCHANGE_START(V5.13) ECAT 5*/
@@ -686,6 +690,7 @@ void Sync1_Isr(void)
 
         /* Reset Sync0 latch counter (to start next Sync0 latch cycle) */
         LatchInputSync0Counter = 0;
+    cpu1_profile_end(AMP_SYNC1, sync_start);
 }
 /////////////////////////////////////////////////////////////////////////////////////////
 /**

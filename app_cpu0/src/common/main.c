@@ -137,6 +137,40 @@ static void report_bridge(void)
                    (unsigned)d.failures, (unsigned)d.reads, (unsigned)d.peak);
 }
 
+/* Convert timer counts outside the real-time core. Nested handler times
+   are inclusive, so the individual maxima cannot be added. */
+static unsigned profile_ns(const AmpControlProfile *p, unsigned id)
+{
+    if (!p->tick_hz) return 0U;
+    uint64_t ns = ((uint64_t)p->event[id].max_ticks * 1000000000ULL +
+                   p->tick_hz / 2U) / p->tick_hz;
+    return ns > UINT32_MAX ? UINT32_MAX : (unsigned)ns;
+}
+
+static void report_control_profile(const AmpTiming *t)
+{
+    const AmpControlProfile *p = &t->profile;
+    xil_printf("[ECAT IRQ] calls/max_ns PDI=%u/%u SYNC0=%u/%u SYNC1=%u/%u TTC=%u/%u\r\n",
+               (unsigned)p->event[AMP_PDI].calls, profile_ns(p, AMP_PDI),
+               (unsigned)p->event[AMP_SYNC0].calls, profile_ns(p, AMP_SYNC0),
+               (unsigned)p->event[AMP_SYNC1].calls, profile_ns(p, AMP_SYNC1),
+               (unsigned)p->event[AMP_TTC].calls, profile_ns(p, AMP_TTC));
+    xil_printf("[ECAT APPL] calls=%u max_ns=%u same_tick=%u no_fifo=%u\r\n",
+               (unsigned)p->event[AMP_APPL].calls, profile_ns(p, AMP_APPL),
+               (unsigned)p->same_tick, (unsigned)p->no_fifo);
+    xil_printf("[FIFO RUN] calls=%u outputs=%u max_ns=%u dt_us=%u..%u gaps=%u missing_ticks=%u\r\n",
+               (unsigned)p->event[AMP_FIFO].calls, (unsigned)p->fifo_outputs,
+               profile_ns(p, AMP_FIFO),
+               (unsigned)(p->fifo_min_us == UINT32_MAX ? 0U : p->fifo_min_us),
+               (unsigned)p->fifo_max_us, (unsigned)p->fifo_gap_count,
+               (unsigned)p->fifo_missing_ticks);
+    xil_printf("[ECAT JITTER] abs_us 0-1=%u 2-5=%u 6-10=%u 11-20=%u gt20=%u first_gt10_cycle=%u pair_us=%u/%u\r\n",
+               (unsigned)t->jitter_bins[0], (unsigned)t->jitter_bins[1],
+               (unsigned)t->jitter_bins[2], (unsigned)t->jitter_bins[3],
+               (unsigned)t->jitter_bins[4], (unsigned)t->jitter_first_cycle,
+               (unsigned)t->jitter_first_us, (unsigned)t->jitter_next_us);
+}
+
 /* Called only by the low-priority 10 s heartbeat. Never wait for CPU1. */
 static void report_timing(void)
 {
@@ -196,6 +230,7 @@ static void report_timing(void)
                    (unsigned)t.sm_disable_calls, (unsigned)t.sm_disable_us,
                    (unsigned)t.sm_disable_channel, (unsigned)t.sm_disable_polls);
     }
+    report_control_profile(&t);
     previous = t;
     last_peak = peak;
     report_bridge();

@@ -13,13 +13,22 @@ static inline uint32_t amp_next_publish_seq(uint32_t current)
     return next != 0U ? next : 2U;
 }
 /* Independent diagnostics, outside the v9 command/status ranges. */
-#define AMP_TIMING_ABI 0x544D0005U
+#define AMP_TIMING_ABI 0x544D0006U
 #define AMP_SM_FAULT 0x534D4641U
 enum { CPU1_SM_ENABLE = 1, CPU1_SM_DISABLE, CPU1_SM_BAD_COUNT };
 enum { AMP_NET_BEFORE, AMP_NET_PHY, AMP_NET_DONE, AMP_NET_FAILED };
 #define AMP_BOOT_CYCLES 100U
 #define AMP_PERIOD_LOW_US 900U
 #define AMP_PERIOD_HIGH_US 1100U
+enum { AMP_PDI, AMP_SYNC0, AMP_SYNC1, AMP_TTC, AMP_APPL, AMP_FIFO, AMP_PROFILE_COUNT };
+typedef struct {
+    uint32_t calls, max_ticks;
+} AmpProfileEvent;
+typedef struct {
+    AmpProfileEvent event[AMP_PROFILE_COUNT];
+    uint32_t tick_hz, same_tick, no_fifo, fifo_outputs;
+    uint32_t fifo_min_us, fifo_max_us, fifo_gap_count, fifo_missing_ticks;
+} AmpControlProfile;
 typedef struct {
     uint32_t version, cycles, last_us, max_us;
     uint32_t period_min_us, period_max_us, overruns, fifo_dt_us;
@@ -34,12 +43,15 @@ typedef struct {
     uint32_t sm_enable_calls, sm_enable_us, sm_enable_channel, sm_enable_polls;
     uint32_t sm_disable_calls, sm_disable_us, sm_disable_channel, sm_disable_polls;
     uint32_t sm_fault_op, sm_fault_channel, sm_fault_readback, sm_fault_us, sm_fault_polls;
+    AmpControlProfile profile;
+    uint32_t jitter_bins[5]; /* Absolute deviation in us: <=1, <=5, <=10, <=20, >20. */
+    uint32_t jitter_first_cycle, jitter_first_us, jitter_next_us;
 } AmpTiming;
 typedef struct {
     uint32_t guard;
     AmpTiming sample;
 } AmpTimingBlock;
-_Static_assert(sizeof(AmpTimingBlock) == 200U, "timing ABI");
+_Static_assert(sizeof(AmpTimingBlock) == 312U, "timing ABI");
 static inline volatile AmpTimingBlock *amp_timing(void)
 {
     return (volatile AmpTimingBlock *)(uintptr_t)(AMP_SHARED_BASE + 0x300U);

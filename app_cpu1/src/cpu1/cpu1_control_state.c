@@ -1,9 +1,12 @@
 #include "xil_types.h"
 #include "xiltimer.h"
+#include "xil_io.h"
+#include "xparameters.h"
 #include "time_utils.h"
 #include "position_fifo.h"
 #include "cpu1_appl_io.h"
 #include "cpu1_control_runtime.h"
+#include "cpu1_profile.h"
 #include <stdint.h>
 
 #define CPU1_STATE_DEFAULT 0U
@@ -34,6 +37,17 @@ volatile float g_cpu1_primary_velocity_p = 0.0f;
 volatile float g_cpu1_primary_velocity_s = 0.0f;
 
 volatile uint32_t g_fifo_actual_dt_us, g_pdo_rx_sequence;
+volatile AmpControlProfile cpu1_profile = {
+    .tick_hz = (COUNTS_PER_SECOND), .fifo_min_us = UINT32_MAX
+};
+volatile uint32_t cpu1_profile_epoch;
+
+uint32_t cpu1_profile_ticks(void)
+{
+    /* Same Cortex-A9 global timer as XTime_GetTime. Short durations need
+       only the low word; unsigned subtraction handles a counter wrap. */
+    return Xil_In32(XPAR_GLOBAL_TIMER_BASEADDR);
+}
 uint32_t g_command_stale_count;
 
 uint32_t getSystemTime_us(void)

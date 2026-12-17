@@ -5,15 +5,18 @@
 #include "xparameters.h"
 #include "xttcps.h"
 #include "cpu1_fpu_irq.h"
+#include "cpu1_profile.h"
 #define ECAT_TTC_DEVICE_BASE XPAR_XTTCPS_0_BASEADDR
 static XTtcPs EcatTtc;
 static void __attribute__((used, noinline)) ecat_ttc_isr(void *callback) {
+  const uint32_t start = cpu1_profile_ticks();
   XTtcPs *timer = (XTtcPs *)callback;
   u32 status = XTtcPs_GetInterruptStatus(timer);
   if ((status & XTTCPS_IXR_INTERVAL_MASK) != 0U) {
     XTtcPs_ClearInterruptStatus(timer, XTTCPS_IXR_INTERVAL_MASK);
     ECAT_CheckTimer();
   }
+  cpu1_profile_end(AMP_TTC, start);
 }
 CPU1_FPU_IRQ_ENTRY(cpu1_ttc_fpu_irq, ecat_ttc_isr)
 int TIMER_Init(void) {

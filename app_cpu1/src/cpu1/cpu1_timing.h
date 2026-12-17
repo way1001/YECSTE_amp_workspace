@@ -4,6 +4,7 @@
 
 typedef struct {
     uint32_t boot_cycles, streak;
+    uint32_t run_cycles, capture_next;
     uint32_t last_cmd_us, last_cmd_seq, last_stale, run_started;
 } Cpu1TimingState;
 
@@ -66,6 +67,19 @@ static inline void cpu1_timing_record(AmpTiming *t, Cpu1TimingState *s,
         if (period < t->boot_min_period_us) t->boot_min_period_us = period;
         if (period > t->boot_max_period_us) t->boot_max_period_us = period;
         return;
+    }
+    ++s->run_cycles;
+    uint32_t delta = period > 1000U ? period - 1000U : 1000U - period;
+    unsigned bin = delta <= 1U ? 0U : delta <= 5U ? 1U :
+                   delta <= 10U ? 2U : delta <= 20U ? 3U : 4U;
+    ++t->jitter_bins[bin];
+    if (s->capture_next) {
+        t->jitter_next_us = period;
+        s->capture_next = 0U;
+    } else if (delta > 10U && !t->jitter_first_cycle) {
+        t->jitter_first_cycle = AMP_BOOT_CYCLES + s->run_cycles;
+        t->jitter_first_us = period;
+        s->capture_next = 1U;
     }
     if (elapsed > t->run_max_us) t->run_max_us = elapsed;
     if (elapsed > 1000U) ++t->run_overruns;

@@ -37,6 +37,7 @@
 
 #include "position_fifo.h"
 #include "time_utils.h"
+#include "cpu1_profile.h"
 #include <xil_io.h>
 extern volatile float g_cpu1_primary_velocity_p;
 extern volatile float g_cpu1_primary_velocity_s;
@@ -946,10 +947,10 @@ void APPL_OutputMapping(UINT16 *pData) {
  */
 
 void APPL_Application(void) {
+  const uint32_t app_start = cpu1_profile_ticks();
 
   // static uint32_t lastPrintTime = 0;
   // static uint32_t deadzoneWarningCount = 0;
-  static uint32_t totalFrameCount = 0;
 
   // 时间戳相关
   static TickType_t lastEcatTime = 0;
@@ -959,7 +960,6 @@ void APPL_Application(void) {
   static uint32_t last_timestamp_us = 0;
   static uint8_t first_time = 1;
 
-  totalFrameCount++;
 
   // ================ 【测试 ECAT 1ms 时间抖动】 ================
   // static uint32_t last_ecat_us = 0;
@@ -992,11 +992,14 @@ void APPL_Application(void) {
     lastEcatTime = currentTime;
 
     if (g_pPositionFIFO) {
+      static TickType_t last_fifo_tick;
 
       uint32_t now_us = getSystemTime_us();
       /* Observe actual spacing without changing compensation or alarm timing. */
       const uint32_t dt_us = 1000U;
       uint32_t elapsed_us = first_time ? 0U : now_us - last_timestamp_us;
+      if (!first_time) cpu1_fifo_interval(elapsed_us, currentTime - last_fifo_tick);
+      last_fifo_tick = currentTime;
       first_time = 0;
       g_fifo_actual_dt_us = elapsed_us;
       last_timestamp_us = now_us;
@@ -1033,8 +1036,12 @@ void APPL_Application(void) {
       int16_t outputVoltage = 0;
       float servo_speed = PrimaryRoller0x7001.ActualVelocityS;
 
-      if (process1msAndOutput(g_pPositionFIFO, voltage, dt_us, servo_speed,
-                              &outputVoltage, elapsed_us)) {
+      const uint32_t fifo_start = cpu1_profile_ticks();
+      bool updated = process1msAndOutput(g_pPositionFIFO, voltage, dt_us, servo_speed,
+                                        &outputVoltage, elapsed_us);
+      cpu1_profile_end(AMP_FIFO, fifo_start);
+      if (updated) {
+        ++cpu1_profile.fifo_outputs;
         g_outputThickness = voltage_to_um(outputVoltage);
       }
 
@@ -1107,8 +1114,13 @@ void APPL_Application(void) {
           }
         }
       }
+    } else {
+      ++cpu1_profile.no_fifo;
     }
+  } else {
+    ++cpu1_profile.same_tick;
   }
+  cpu1_profile_end(AMP_APPL, app_start);
 
   // // ========== 3. 调试输出（每15秒打印一次） ==========
   // const TickType_t printInterval = pdMS_TO_TICKS(15000);
