@@ -602,10 +602,11 @@ static void UpdateEcatProcessData(UINT16 measuredThicknessUm) {
 
     float multiplier = 1.0f;
 
-    if (g_outputThickness == 0.0f) {
-      // if (fabsf(g_outputThickness) < 1e-6f) {
-      multiplier = 1.0f;
-    } else {
+    /* FIFO 低速时可多周期保持同一点，启停系数只作用于原始厚度。 */
+    const float rawThickness = g_outputThickness;
+    if (rawThickness > 0.0f && isfinite(rawThickness)) {
+      /* 首个有效点跳过软补偿，直接用原始厚度计算倍率。 */
+      float compensated = rawThickness;
       // const float targetThickness =
       //     (float)RatedSpeedCalibration * WeightAdjustmentCoefficient *
       //     0.001f;
@@ -715,9 +716,7 @@ static void UpdateEcatProcessData(UINT16 measuredThicknessUm) {
             comp_factor = fist_coeff + (1.0f - fist_coeff) * r;
           }
 
-          s_ecatOutputThickness = g_outputThickness * comp_factor;
-          s_ecatOutputThickness =
-              fminf(fmaxf(s_ecatOutputThickness, 2000.0f), 6000.0f);
+          compensated = fminf(fmaxf(rawThickness * comp_factor, 2000.0f), 6000.0f);
         }
 
         // 退出启动段的条件：达到 deadzone_mm * 1.24
@@ -809,18 +808,14 @@ static void UpdateEcatProcessData(UINT16 measuredThicknessUm) {
             comp_factor = limit;
         }
 
-        s_ecatOutputThickness = g_outputThickness * comp_factor;
-        s_ecatOutputThickness =
-            fminf(fmaxf(s_ecatOutputThickness, 2000.0f), 6000.0f);
+        compensated = fminf(fmaxf(rawThickness * comp_factor, 2000.0f), 6000.0f);
 
         goto skip_compensation;
       }
 
-      s_ecatOutputThickness = g_outputThickness;
-
     skip_compensation:
-      // s_ecatOutputThickness = g_outputThickness;
-      multiplier = targetThickness / s_ecatOutputThickness;
+      s_ecatOutputThickness = compensated;
+      multiplier = targetThickness / compensated;
 
       if (multiplier > 2.0f)
         multiplier = 2.0f;
