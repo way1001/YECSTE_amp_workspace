@@ -236,14 +236,15 @@ static void heartbeat_task(void *arg)
         g_amp_error = 5U;
         for (;;) { vTaskDelay(pdMS_TO_TICKS(1000)); }
     }
+    TaskHandle_t bridge_task = NULL;
     if (!cpu0_start_save_task() ||
         xTaskCreate(cpu0_data_bridge_task, "data_bridge", 1024, NULL,
-                    tskIDLE_PRIORITY + 2, NULL) != pdPASS) {
+                    tskIDLE_PRIORITY + 2, &bridge_task) != pdPASS) {
         g_amp_error = 9U;
         vTaskDelete(NULL);
         return;
     }
-    lwip_init_task();
+    lwip_init_task(bridge_task);
     web_ip_cfg_init();
     amp_barrier();
     shared->cpu[0].magic = AMP_MAGIC; /* Scheduler/GIC/tick initialized. */

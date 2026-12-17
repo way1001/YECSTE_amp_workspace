@@ -375,7 +375,11 @@ static void vSendADCDataToClient(struct tcp_pcb *client_pcb)
 #endif
 
 /* ---------- 入口：被 main() 调用 ---------- */
-void lwip_init_task(void)
+#define LWIP_INIT_PRIORITY (tskIDLE_PRIORITY + 3U)
+#define BRIDGE_PHY_PRIORITY (LWIP_INIT_PRIORITY + 1U)
+_Static_assert(BRIDGE_PHY_PRIORITY < configMAX_PRIORITIES, "PHY bridge priority");
+
+void lwip_init_task(TaskHandle_t bridge_task)
 {
     if (xLWIP_Ready_Sem == NULL)
         xLWIP_Ready_Sem = xSemaphoreCreateBinary();
@@ -384,15 +388,14 @@ void lwip_init_task(void)
     // sys_thread_new("lwip_main", tcp_server_thread, NULL,
     //                DEFAULT_THREAD_STACKSIZE, DEFAULT_THREAD_PRIO);
     // printf("C-library heap free: %d bytes\n", mallinfo().fordblks);
-     xTaskCreate(tcp_server_thread, "lwip_main", 
-                2048, NULL, 
-                tskIDLE_PRIORITY + 3, NULL);
+    xTaskCreate(tcp_server_thread, "lwip_main", 2048, bridge_task,
+                LWIP_INIT_PRIORITY, NULL);
 }
 
 /* lwIP 主线程：DHCP → TCP 服务器 */
 static void tcp_server_thread(void *arg)
 {
-    (void)arg;
+    TaskHandle_t bridge_task = (TaskHandle_t)arg;
     ip_addr_t  ipaddr, netmask, gw;
     u8_t mac[6] = {0x00, 0x0a, 0x35, 0x00, 0x01, 0x02};
     BaseType_t use_dhcp = pdFALSE;
@@ -527,18 +530,22 @@ if (mask != 0x00000000 && mask != 0xFFFFFFFF) {
     }
 
     xil_printf("[LWIP] Starting GEM/PHY setup at 100 Mbps\r\n");
+    /* The KSZ9031 BSP polls the global timer in sleep(1). Let only the
+       periodic bridge preempt it, without changing QSPI startup ordering. */
+    UBaseType_t normal_priority = uxTaskPriorityGet(bridge_task);
+    vTaskPrioritySet(bridge_task, BRIDGE_PHY_PRIORITY);
     cpu0_phy_start = xTaskGetTickCount();
     amp_shared()->cpu[0].net_phase = AMP_NET_PHY;
-    if (!xemac_add(&server_netif, &ipaddr, &netmask, &gw,
-                   mac, XPAR_XEMACPS_0_BASEADDR)) {
-        cpu0_phy_end = xTaskGetTickCount();
-        amp_shared()->cpu[0].net_phase = AMP_NET_FAILED;
+    struct netif *added = xemac_add(&server_netif, &ipaddr, &netmask, &gw,
+                                    mac, XPAR_XEMACPS_0_BASEADDR);
+    cpu0_phy_end = xTaskGetTickCount();
+    amp_shared()->cpu[0].net_phase = added ? AMP_NET_DONE : AMP_NET_FAILED;
+    vTaskPrioritySet(bridge_task, normal_priority);
+    if (!added) {
         xil_printf("ERROR: xemac_add failed\r\n");
         vTaskDelete(NULL);
         return;
     }
-    cpu0_phy_end = xTaskGetTickCount();
-    amp_shared()->cpu[0].net_phase = AMP_NET_DONE;
     xil_printf("[LWIP] GEM/PHY setup complete\r\n");
     netif_set_default(&server_netif);
     netif_set_up(&server_netif);
