@@ -201,6 +201,7 @@ V4.00 ECAT 7: The return values for the AL-StatusCode were changed to UINT16
 
 #define    _ECATSLV_    1
 #include "ecatslv.h"
+#include "cpu1_sm_diag.h"
 #undef    _ECATSLV_
 /*remove definition of _ECATSLV_ (#ifdef is used in ecatslv.h)*/
 
@@ -349,6 +350,35 @@ TSYNCMAN ESCMEM * GetSyncMan( UINT8 channel )
     return &SyncManInfo;
 }
 
+/* Preserve SSC void entry points. On failure callers unwind to the adapter;
+   never retry another channel or acknowledge the interrupted transition. */
+static void SetSyncManChannel(UINT8 channel, UINT16 request)
+{
+    const UINT16 offset = ESC_SYNCMAN_ACTIVE_OFFSET + SIZEOF_SM_REGISTER * channel;
+    UINT16 status;
+    uint32_t polls = 0U;
+    if (cpu1_sm_fault.operation) return;
+    const uint32_t start = getSystemTime_us();
+    HW_EscWriteWord(request, offset);
+    for (;;) {
+        HW_EscReadWord(status, offset);
+        ++polls;
+        const uint32_t elapsed = getSystemTime_us() - start;
+        if ((status & SM_SETTING_PDI_DISABLE) == request) {
+            cpu1_sm_record(request ? &cpu1_sm_disable : &cpu1_sm_enable,
+                           channel, polls, elapsed);
+            return;
+        }
+        if (polls >= CPU1_SM_MAX_POLLS || elapsed >= CPU1_SM_TIMEOUT_US) {
+            cpu1_sm_fault = (Cpu1SmFault){
+                request ? CPU1_SM_DISABLE : CPU1_SM_ENABLE,
+                channel, status, elapsed, polls
+            };
+            return;
+        }
+    }
+}
+
 /////////////////////////////////////////////////////////////////////////////////////////
 /**
  \param     channel        Sync Manager channel
@@ -357,19 +387,7 @@ TSYNCMAN ESCMEM * GetSyncMan( UINT8 channel )
 *////////////////////////////////////////////////////////////////////////////////////////
 void DisableSyncManChannel(UINT8 channel)
 {
-    UINT16 Offset;
-    //The register 0x806 is only readable from PDI => writing 0 is valid
-    VARVOLATILE UINT16 smStatus = SM_SETTING_PDI_DISABLE;
-    Offset = (ESC_SYNCMAN_ACTIVE_OFFSET + (SIZEOF_SM_REGISTER*channel));
-
-
-    HW_EscWriteWord(smStatus,Offset);
-    
-    /*wait until SyncManager is disabled*/
-    do
-    {
-        HW_EscReadWord(smStatus, Offset);
-    }while(!(smStatus & SM_SETTING_PDI_DISABLE));
+    SetSyncManChannel(channel, SM_SETTING_PDI_DISABLE);
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////
@@ -380,20 +398,7 @@ void DisableSyncManChannel(UINT8 channel)
 *////////////////////////////////////////////////////////////////////////////////////////
 void EnableSyncManChannel(UINT8 channel)
 {
-    UINT16 Offset;
-    //The register 0x806 is only readable from PDI => writing 0 is valid
-    VARVOLATILE UINT16 smStatus = 0x0000;
-    Offset = (ESC_SYNCMAN_ACTIVE_OFFSET + (SIZEOF_SM_REGISTER*channel));
-
-
-    HW_EscWriteWord(smStatus,Offset);
-    
-    /*wait until SyncManager is enabled*/
-    do
-    {
-        HW_EscReadWord(smStatus,Offset);
-
-    }while((smStatus & SM_SETTING_PDI_DISABLE));
+    SetSyncManChannel(channel, 0U);
 }
 
 
@@ -1235,11 +1240,13 @@ UINT16 StartInputHandler(void)
     if(nPdOutputSize > 0)
     {
         EnableSyncManChannel(PROCESS_DATA_OUT);
+        if (cpu1_sm_fault.operation) return ALSTATUSCODE_UNSPECIFIEDERROR;
     }
 
     if(nPdInputSize > 0)
     {
         EnableSyncManChannel(PROCESS_DATA_IN);
+        if (cpu1_sm_fault.operation) return ALSTATUSCODE_UNSPECIFIEDERROR;
     }
 
     /*write initial input data*/
@@ -1322,12 +1329,14 @@ void StopInputHandler(void)
     {
         /* disable the Sync Manager Channel 2 (outputs) */
         DisableSyncManChannel(PROCESS_DATA_OUT);
+        if (cpu1_sm_fault.operation) return;
     }
 
     if(nPdInputSize > 0)
     {
         /*disable Sync Manager 3 (inputs) if no outputs available*/
         DisableSyncManChannel(PROCESS_DATA_IN);
+        if (cpu1_sm_fault.operation) return;
     }
 
     /* reset the events in the AL Event mask register (0x204) */
@@ -1579,6 +1588,7 @@ void AL_ControlInd(UINT8 alControl, UINT16 alStatusCode)
               if result is unequal 0, the slave will stay in INIT
               and sets the ErrorInd Bit (bit 4) of the AL-Status */
             result = MBX_StartMailboxHandler();
+            if (cpu1_sm_fault.operation) return;
             if (result == 0)
             {
                 bApplEsmPending = FALSE;
@@ -1602,6 +1612,7 @@ void AL_ControlInd(UINT8 alControl, UINT16 alStatusCode)
                     }
 
                  MBX_StopMailboxHandler();
+                 if (cpu1_sm_fault.operation) return;
             }
 
             }
@@ -1610,6 +1621,7 @@ void AL_ControlInd(UINT8 alControl, UINT16 alStatusCode)
         case PREOP_2_SAFEOP:
             /* start the input handler (function is defined above) */
             result = StartInputHandler();
+            if (cpu1_sm_fault.operation) return;
             if ( result == 0 )
             {
                 bApplEsmPending = FALSE;
@@ -1637,6 +1649,7 @@ void AL_ControlInd(UINT8 alControl, UINT16 alStatusCode)
                 }
 
                 StopInputHandler();
+                if (cpu1_sm_fault.operation) return;
             }
             break;
 
@@ -1648,11 +1661,13 @@ void AL_ControlInd(UINT8 alControl, UINT16 alStatusCode)
                 if (nPdOutputSize > 0)
                 {
                     EnableSyncManChannel(PROCESS_DATA_OUT);
+                    if (cpu1_sm_fault.operation) return;
                 }
                 else
                     if (nPdInputSize > 0)
                     {
                         EnableSyncManChannel(PROCESS_DATA_IN);
+                        if (cpu1_sm_fault.operation) return;
                     }
             }
             /*ECATCHANGE_END(V5.13) ESM2*/
@@ -1714,6 +1729,7 @@ void AL_ControlInd(UINT8 alControl, UINT16 alStatusCode)
             APPL_StopInputHandler();
            
             StopInputHandler();
+            if (cpu1_sm_fault.operation) return;
 
             bApplEsmPending = FALSE;
 
@@ -1739,6 +1755,7 @@ void AL_ControlInd(UINT8 alControl, UINT16 alStatusCode)
             result = APPL_StopInputHandler();
             
             StopInputHandler();
+            if (cpu1_sm_fault.operation) return;
 
             bApplEsmPending = FALSE;
 
@@ -1750,6 +1767,7 @@ void AL_ControlInd(UINT8 alControl, UINT16 alStatusCode)
 
         case PREOP_2_INIT:
             MBX_StopMailboxHandler();
+            if (cpu1_sm_fault.operation) return;
             result = APPL_StopMailboxHandler();
 
             BackToInitTransition();
@@ -1771,11 +1789,13 @@ void AL_ControlInd(UINT8 alControl, UINT16 alStatusCode)
                     if(nPdOutputSize > 0)
                     {
                         EnableSyncManChannel(PROCESS_DATA_OUT);
+                        if (cpu1_sm_fault.operation) return;
                     }
                     else 
                     if(nPdInputSize > 0)
                     {
                         EnableSyncManChannel(PROCESS_DATA_IN);
+                        if (cpu1_sm_fault.operation) return;
                     }
                 }
             
@@ -1814,18 +1834,22 @@ void AL_ControlInd(UINT8 alControl, UINT16 alStatusCode)
             APPL_StopInputHandler();
 
             StopInputHandler();
+            if (cpu1_sm_fault.operation) return;
         case STATE_PREOP:
             if ( result == ALSTATUSCODE_INVALIDMBXCFGINPREOP )
             {
                 /* the mailbox sync manager settings were wrong, switch back to INIT */
                 MBX_StopMailboxHandler();
+                if (cpu1_sm_fault.operation) return;
                 APPL_StopMailboxHandler();
 
                 /*Disable SM0 (MBX Out)*/
                 DisableSyncManChannel(MAILBOX_WRITE);
+                if (cpu1_sm_fault.operation) return;
 
                 /*Disable SM1 (MBX In)*/
                 DisableSyncManChannel(MAILBOX_READ);
+                if (cpu1_sm_fault.operation) return;
 
                 nAlStatus = STATE_INIT;
             }
@@ -1883,12 +1907,14 @@ void AL_ControlInd(UINT8 alControl, UINT16 alStatusCode)
             {
                 /* disable the Sync Manager Channel 2 (outputs) */
                 DisableSyncManChannel(PROCESS_DATA_OUT);
+                if (cpu1_sm_fault.operation) return;
             }
             else
                 if(nPdInputSize > 0)
             {
                 /*disable Sync Manager 3 (inputs) if no outputs available*/
                 DisableSyncManChannel(PROCESS_DATA_IN);
+                if (cpu1_sm_fault.operation) return;
             }
 
         }
@@ -1967,6 +1993,7 @@ void AL_ControlRes(void)
                         }
 
                     MBX_StopMailboxHandler();
+                    if (cpu1_sm_fault.operation) return;
                     /*ECATCHANGE_START(V5.13) ESM1*/
                     if((u8LocalErrorState & STATE_MASK) == STATE_INIT)
                         /*ECATCHANGE_END(V5.13) ESM1*/
@@ -1988,6 +2015,7 @@ void AL_ControlRes(void)
                         }
 
                     StopInputHandler();
+                    if (cpu1_sm_fault.operation) return;
                     
                     /*ECATCHANGE_START(V5.13) ESM1*/
                     if ((u8LocalErrorState & STATE_MASK) == STATE_PREOP)
@@ -2099,6 +2127,7 @@ void AL_ControlRes(void)
                             {
                                 APPL_StopMailboxHandler();
                                 MBX_StopMailboxHandler();
+                                if (cpu1_sm_fault.operation) return;
                             }
                         }
                     }
@@ -2123,6 +2152,7 @@ void AL_ControlRes(void)
                             {
                                 APPL_StopInputHandler();
                                 StopInputHandler();
+                                if (cpu1_sm_fault.operation) return;
                             }
                         }
                     }
@@ -2305,6 +2335,7 @@ void CheckIfEcatError(void)
             )
          {
             AL_ControlInd(STATE_SAFEOP, ALSTATUSCODE_SMWATCHDOG);
+            if (cpu1_sm_fault.operation) return;
             return;
          }
 
@@ -2323,11 +2354,13 @@ void CheckIfEcatError(void)
            if(!bDcRunning)
            {
                AL_ControlInd(STATE_SAFEOP, ALSTATUSCODE_FATALSYNCERROR);
+               if (cpu1_sm_fault.operation) return;
                return;
            }
            else if(!bSmSyncSequenceValid)
            {
                AL_ControlInd(STATE_SAFEOP, ALSTATUSCODE_SYNCERROR);
+               if (cpu1_sm_fault.operation) return;
                return;
            }
         
@@ -2403,10 +2436,12 @@ void ECAT_StateChange(UINT8 alStatus, UINT16 alStatusCode)
                      
                           APPL_StopMailboxHandler();
                           MBX_StopMailboxHandler();
+                          if (cpu1_sm_fault.operation) return;
                     break;
                     case PREOP_2_SAFEOP:
                           APPL_StopInputHandler();
                           StopInputHandler();
+                          if (cpu1_sm_fault.operation) return;
                     break;
                     case SAFEOP_2_OP:
                           APPL_StopOutputHandler();
@@ -2479,6 +2514,7 @@ void ECAT_StateChange(UINT8 alStatus, UINT16 alStatusCode)
             {
                /* no error pending and the target state is lower than the current one*/
                 AL_ControlInd(alStatus, alStatusCode);
+                if (cpu1_sm_fault.operation) return;
             }
         }
         /*ECATCHANGE_START(V5.13) ESM1*/
@@ -2509,6 +2545,11 @@ void ECAT_Init(void)
 
     TmpVar = SWAPWORD(TmpVar);
     nMaxSyncMan = (UINT8) ((TmpVar & ESC_SM_CHANNELS_MASK)>> ESC_SM_CHANNELS_SHIFT);
+    /* Recheck SSC's own read before using it as a loop bound. */
+    if (nMaxSyncMan != 8U) {
+        cpu1_sm_fault = (Cpu1SmFault){CPU1_SM_BAD_COUNT, 0U, TmpVar, 0U, 0U};
+        return;
+    }
 
     HW_EscReadWord(TmpVar, ESC_DPRAM_SIZE_OFFSET);
     TmpVar = SWAPWORD(TmpVar);
@@ -2525,6 +2566,7 @@ void ECAT_Init(void)
     for (i = 0; i < nMaxSyncMan; i++)
     {
         DisableSyncManChannel(i);
+        if (cpu1_sm_fault.operation) return;
     }
 
     /* initialize the mailbox handler */
@@ -2623,6 +2665,7 @@ void ECAT_Main(void)
             ALEventReg &= ~((AL_CONTROL_EVENT) | (SM_CHANGE_EVENT));
 
             AL_ControlInd((UINT8)EscAlControl, 0); /* in AL_ControlInd the state transition will be checked and done */
+            if (cpu1_sm_fault.operation) return;
 
             /* SM-Change-Event was handled too */
 
@@ -2636,11 +2679,13 @@ void ECAT_Main(void)
 
         /* AL_ControlInd is called with the actual state, so that the correct SM settings will be checked */
         AL_ControlInd(nAlStatus & STATE_MASK, 0);
+        if (cpu1_sm_fault.operation) return;
     }
 
     if(bEcatWaitForAlControlRes)
     {
         AL_ControlRes();
+        if (cpu1_sm_fault.operation) return;
     }
     /*The order of mailbox event processing was changed to prevent race condition errors.
         The SM1 activate Byte (Register 0x80E) was read before reading AL Event register.
@@ -2655,6 +2700,7 @@ void ECAT_Main(void)
             if (!(sm1Activate & SM_SETTING_ENABLE_VALUE))
             {
                 AL_ControlInd(nAlStatus & STATE_MASK, 0);
+                if (cpu1_sm_fault.operation) return;
             }
 
 /*ECATCHANGE_START(V5.13) MBX1*/
@@ -2682,6 +2728,7 @@ void ECAT_Main(void)
                 /* Repeat Bit (Bit 1) has toggled, there is a repeat request, in MBX_MailboxRepeatReq the correct
                    response will put in the send mailbox again */
                 MBX_MailboxRepeatReq();
+                if (cpu1_sm_fault.operation) return;
                 /* acknowledge the repeat request after the send mailbox was updated by writing the Repeat Bit
                    in the Repeat Ack Bit (Bit 1) of the PDI Ctrl-Byte of SM 1 (Register 0x80F) */
                 if (bMbxRepeatToggle)

@@ -13,7 +13,9 @@ static inline uint32_t amp_next_publish_seq(uint32_t current)
     return next != 0U ? next : 2U;
 }
 /* Independent diagnostics, outside the v9 command/status ranges. */
-#define AMP_TIMING_ABI 0x544D0003U
+#define AMP_TIMING_ABI 0x544D0005U
+#define AMP_SM_FAULT 0x534D4641U
+enum { CPU1_SM_ENABLE = 1, CPU1_SM_DISABLE, CPU1_SM_BAD_COUNT };
 enum { AMP_NET_BEFORE, AMP_NET_PHY, AMP_NET_DONE, AMP_NET_FAILED };
 #define AMP_BOOT_CYCLES 100U
 #define AMP_PERIOD_LOW_US 900U
@@ -29,12 +31,15 @@ typedef struct {
     uint32_t session, first_cmd_seq, max_gap_us, gap_cycles;
     uint32_t stale_cycle, stale_phase, stale_seq, recover_cycle, recover_seq;
     uint32_t run_stale, run_gap_us;
+    uint32_t sm_enable_calls, sm_enable_us, sm_enable_channel, sm_enable_polls;
+    uint32_t sm_disable_calls, sm_disable_us, sm_disable_channel, sm_disable_polls;
+    uint32_t sm_fault_op, sm_fault_channel, sm_fault_readback, sm_fault_us, sm_fault_polls;
 } AmpTiming;
 typedef struct {
     uint32_t guard;
     AmpTiming sample;
 } AmpTimingBlock;
-_Static_assert(sizeof(AmpTimingBlock) == 148U, "timing ABI");
+_Static_assert(sizeof(AmpTimingBlock) == 200U, "timing ABI");
 static inline volatile AmpTimingBlock *amp_timing(void)
 {
     return (volatile AmpTimingBlock *)(uintptr_t)(AMP_SHARED_BASE + 0x300U);

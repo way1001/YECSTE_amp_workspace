@@ -139,6 +139,7 @@ V4.07 ECAT 1: The sources for SPI and MCI were merged (in ecat_def.h<br>
 
 
 #include "ecatslv.h"
+#include "cpu1_sm_diag.h"
 
 
 
@@ -331,8 +332,10 @@ UINT16 MBX_StartMailboxHandler(void)
 
     /* enable the receive mailbox sync manager channel */
     EnableSyncManChannel(MAILBOX_WRITE);
+    if (cpu1_sm_fault.operation) return ALSTATUSCODE_UNSPECIFIEDERROR;
     /* enable the send mailbox sync manager channel */
     EnableSyncManChannel(MAILBOX_READ);
+    if (cpu1_sm_fault.operation) return ALSTATUSCODE_UNSPECIFIEDERROR;
 
         psWriteMbx = (TMBX MBXMEM *) APPL_AllocMailboxBuffer(u16ReceiveMbxSize);
         if(psWriteMbx == NULL)
@@ -376,8 +379,10 @@ void MBX_StopMailboxHandler(void)
     bMbxRunning = FALSE;
     /* disable the receive mailbox sync manager channel */
     DisableSyncManChannel(MAILBOX_WRITE);
+    if (cpu1_sm_fault.operation) return;
     /* disable the send mailbox sync manager channel */
     DisableSyncManChannel(MAILBOX_READ);
+    if (cpu1_sm_fault.operation) return;
     /* initialize variables again */
 
 
@@ -641,11 +646,13 @@ void MBX_MailboxRepeatReq(void)
         {
             /* mailbox is full, take the buffer off */
             DisableSyncManChannel(MAILBOX_READ);
+            if (cpu1_sm_fault.operation) { LEAVE_MBX_CRITICAL; return; }
 
             /* store the buffer to be sent next */
             psStoreMbx = psReadMbx;
             /* enable the mailbox again */
             EnableSyncManChannel(MAILBOX_READ);
+            if (cpu1_sm_fault.operation) { LEAVE_MBX_CRITICAL; return; }
 
             /* HBu 15.02.06: flag has to be reset otherwise the mailbox service
                              will not be copied by MBX_CopyToSendMailbox */

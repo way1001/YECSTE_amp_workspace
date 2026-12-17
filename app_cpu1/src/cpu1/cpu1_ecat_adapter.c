@@ -7,12 +7,15 @@
 #include "cpu1_control_runtime.h"
 #include "cpu1_params.h"
 #include "cpu1_timing.h"
+#include "cpu1_sm_diag.h"
 #include "time_utils.h"
 #include "position_fifo.h"
 #include "ax58100hw.h"
 #include "esc.h"
 #include "ecatslv.h"
+#include "mailbox.h"
 #include "line.h"
+#include "timer.h"
 #include <stdint.h>
 
 /* Missing production entry points must fail the link. */
@@ -32,6 +35,8 @@ extern volatile float s_ecatOutputThickness;
 extern volatile int32_t g_d_alarm_value;
 
 volatile uint16_t g_cpu1_al_status_code;
+Cpu1SmDiag cpu1_sm_enable, cpu1_sm_disable;
+Cpu1SmFault cpu1_sm_fault;
 
 static void publish_timing(const AmpTiming *sample)
 {
@@ -42,6 +47,40 @@ static void publish_timing(const AmpTiming *sample)
     block->sample = *sample;
     amp_barrier();
     block->guard = next;
+}
+
+/* Task context only. Stop the local SSC sources, leave the RTOS heartbeat
+   alive and publish diagnostics before trying any more ESC accesses. */
+static void stop_on_sm_fault(AmpTiming *timing, int running)
+{
+    volatile AmpShared *shared = amp_shared();
+    volatile AmpSlot *slot = &shared->cpu[1];
+    if (running) {
+        ESC_DisableInterrupt();
+#if DC_SUPPORTED
+        SYNC0_DisableInterrupt();
+        SYNC1_DisableInterrupt();
+#endif
+        TIMER_DisableInterrupt();
+        TIMER_Stop();
+    }
+    bEcatInputUpdateRunning = bEcatOutputUpdateRunning = FALSE;
+    bMbxRunning = bEcatWaitForAlControlRes = FALSE;
+    bDcSyncActive = bEscIntEnabled = FALSE;
+    *cpu1_status_guard() = 0U;
+    slot->session = 0U;
+    slot->ecat_init = AMP_SM_FAULT;
+    timing->session = shared->cpu[0].session;
+    timing->cycles = slot->ecat_cycles;
+    timing->sm_fault_op = cpu1_sm_fault.operation;
+    timing->sm_fault_channel = cpu1_sm_fault.channel;
+    timing->sm_fault_readback = cpu1_sm_fault.readback;
+    timing->sm_fault_us = cpu1_sm_fault.elapsed_us;
+    timing->sm_fault_polls = cpu1_sm_fault.polls;
+    publish_timing(timing);
+    g_cpu1_al_status_code = ALSTATUSCODE_UNSPECIFIEDERROR;
+    SetALStatus(STATE_INIT | STATE_CHANGE, ALSTATUSCODE_UNSPECIFIEDERROR);
+    for (;;) vTaskSuspend(NULL);
 }
 
 void cpu1_ecat_task(void *argument)
@@ -111,6 +150,7 @@ void cpu1_ecat_task(void *argument)
     if (init_status == 0U) {
         stage = "SSC";
         init_status = (uint32_t)MainInit() << 8;
+        if (cpu1_sm_fault.operation) stop_on_sm_fault(&timing, 0);
     }
     if (init_status != 0U) {
         slot->ecat_init = init_status;
@@ -152,6 +192,7 @@ void cpu1_ecat_task(void *argument)
             slot->session = session; /* Published under the status guard. */
         }
         MainLoop();
+        if (cpu1_sm_fault.operation) stop_on_sm_fault(&timing, 1);
         UINT16 al_status = 0U;
         UINT16 al_status_code = 0U;
         HW_EscReadWord(al_status, ESC_AL_STATUS_OFFSET);
@@ -234,6 +275,14 @@ void cpu1_ecat_task(void *argument)
             timing.fifo_dt_us = g_fifo_actual_dt_us;
             timing.command_stale = g_command_stale_count;
             timing.pdo_maps = g_pdo_rx_sequence;
+            timing.sm_enable_calls = cpu1_sm_enable.calls;
+            timing.sm_enable_us = cpu1_sm_enable.max_us;
+            timing.sm_enable_channel = cpu1_sm_enable.channel;
+            timing.sm_enable_polls = cpu1_sm_enable.max_polls;
+            timing.sm_disable_calls = cpu1_sm_disable.calls;
+            timing.sm_disable_us = cpu1_sm_disable.max_us;
+            timing.sm_disable_channel = cpu1_sm_disable.channel;
+            timing.sm_disable_polls = cpu1_sm_disable.max_polls;
             publish_timing(&timing);
         }
         vTaskDelayUntil(&last, pdMS_TO_TICKS(1));

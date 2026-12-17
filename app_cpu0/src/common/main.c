@@ -156,6 +156,18 @@ static void report_timing(void)
         report_bridge();
         return;
     }
+    if (t.sm_fault_op) {
+        if (!previous.sm_fault_op || previous.session != t.session) {
+            xil_printf("[ECAT SM FAULT] op=%s ch=%u raw=0x%x us=%u polls=%u cycles=%u restart required\r\n",
+                       t.sm_fault_op == CPU1_SM_ENABLE ? "enable" :
+                       t.sm_fault_op == CPU1_SM_DISABLE ? "disable" : "SM_COUNT",
+                       (unsigned)t.sm_fault_channel, (unsigned)t.sm_fault_readback,
+                       (unsigned)t.sm_fault_us, (unsigned)t.sm_fault_polls, (unsigned)t.cycles);
+            previous = t;
+        }
+        return;
+    }
+    if (previous.sm_fault_op) previous = (AmpTiming){0};
     report_fifo_once();
 
     uint32_t peak = g_bridge_fail_peak;
@@ -174,6 +186,15 @@ static void report_timing(void)
                    (unsigned)AMP_BOOT_CYCLES, (unsigned)t.first_period_us,
                    (unsigned)t.boot_max_us, (unsigned)t.boot_min_period_us,
                    (unsigned)t.boot_max_period_us);
+    }
+    if (!previous.version || t.cycles < previous.cycles ||
+        t.sm_enable_calls != previous.sm_enable_calls ||
+        t.sm_disable_calls != previous.sm_disable_calls) {
+        xil_printf("[ECAT SM] enable=%u max_us=%u ch=%u max_polls=%u disable=%u max_us=%u ch=%u max_polls=%u\r\n",
+                   (unsigned)t.sm_enable_calls, (unsigned)t.sm_enable_us,
+                   (unsigned)t.sm_enable_channel, (unsigned)t.sm_enable_polls,
+                   (unsigned)t.sm_disable_calls, (unsigned)t.sm_disable_us,
+                   (unsigned)t.sm_disable_channel, (unsigned)t.sm_disable_polls);
     }
     previous = t;
     last_peak = peak;

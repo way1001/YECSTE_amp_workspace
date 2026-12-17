@@ -135,6 +135,7 @@ V4.00 APPL 6: The main function was split in MainInit and MainLoop
 ------
 -----------------------------------------------------------------------------------------*/
 #include "ecatslv.h"
+#include "cpu1_sm_diag.h"
 
 #define    _ECATAPPL_ 1
 #include "ecatappl.h"
@@ -908,6 +909,7 @@ UINT16 MainInit(void)
 
     /* initialize the EtherCAT Slave Interface */
     ECAT_Init();
+    if (cpu1_sm_fault.operation) return ALSTATUSCODE_UNSPECIFIEDERROR;
     /* initialize the objects */
     COE_ObjInit();
 
@@ -1047,10 +1049,12 @@ void MainLoop(void)
 
         /* call EtherCAT functions */
         ECAT_Main();
+        if (cpu1_sm_fault.operation) return;
 
         /* call lower prior application part */
        COE_Main();
        CheckIfEcatError();
+       if (cpu1_sm_fault.operation) return;
 
 
     if (pAPPL_MainLoop != NULL)
