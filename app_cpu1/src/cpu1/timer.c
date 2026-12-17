@@ -4,9 +4,10 @@
 #include "xinterrupt_wrap.h"
 #include "xparameters.h"
 #include "xttcps.h"
+#include "cpu1_fpu_irq.h"
 #define ECAT_TTC_DEVICE_BASE XPAR_XTTCPS_0_BASEADDR
 static XTtcPs EcatTtc;
-static void ecat_ttc_isr(void *callback) {
+static void __attribute__((used, noinline)) ecat_ttc_isr(void *callback) {
   XTtcPs *timer = (XTtcPs *)callback;
   u32 status = XTtcPs_GetInterruptStatus(timer);
   if ((status & XTTCPS_IXR_INTERVAL_MASK) != 0U) {
@@ -14,6 +15,7 @@ static void ecat_ttc_isr(void *callback) {
     ECAT_CheckTimer();
   }
 }
+CPU1_FPU_IRQ_ENTRY(cpu1_ttc_fpu_irq, ecat_ttc_isr)
 int TIMER_Init(void) {
   XTtcPs_Config *config = XTtcPs_LookupConfig(ECAT_TTC_DEVICE_BASE);
   if (config == NULL)
@@ -29,7 +31,7 @@ int TIMER_Init(void) {
   XTtcPs_SetPrescaler(&EcatTtc, prescaler);
   XTtcPs_SetInterval(&EcatTtc, interval);
   XTtcPs_EnableInterrupts(&EcatTtc, XTTCPS_IXR_INTERVAL_MASK);
-  return XSetupInterruptSystem(&EcatTtc, ecat_ttc_isr, XPAR_XTTCPS_0_INTERRUPTS,
+  return XSetupInterruptSystem(&EcatTtc, cpu1_ttc_fpu_irq, XPAR_XTTCPS_0_INTERRUPTS,
                                XPAR_XTTCPS_0_INTERRUPT_PARENT,
                                XINTERRUPT_DEFAULT_PRIORITY);
 }

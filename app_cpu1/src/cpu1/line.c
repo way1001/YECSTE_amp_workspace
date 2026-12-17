@@ -15,6 +15,7 @@
 #include "xil_printf.h"
 #include "ax58100hw.h"
 #include "xinterrupt_wrap.h"
+#include "cpu1_fpu_irq.h"
 
 /************************** Constant Definitions ****************************/
 
@@ -33,6 +34,7 @@ static int GpioIntrExample(XGpioPs *Gpio, UINTPTR BaseAddress);
 static void IntrHandler(void *CallBackRef, u32 Bank, u32 Status);
 
 static XGpioPs Gpio; /* The Instance of the GPIO Driver */
+CPU1_FPU_IRQ_ENTRY(cpu1_gpio_fpu_irq, XGpioPs_IntrHandler)
 
 int LINE_Init(void)
 {
@@ -88,7 +90,7 @@ int GpioIntrExample(XGpioPs *Gpio, UINTPTR BaseAddress)
 	XGpioPs_SetCallbackHandler(Gpio, (void *)Gpio, IntrHandler);
 
 
-	Status = XSetupInterruptSystem(Gpio, (void *)&XGpioPs_IntrHandler,
+	Status = XSetupInterruptSystem(Gpio, (void *)&cpu1_gpio_fpu_irq,
 				       GPIO_INTERRUPT_ID,
 				       XPAR_XGPIOPS_0_INTERRUPT_PARENT,
 				       XINTERRUPT_DEFAULT_PRIORITY);

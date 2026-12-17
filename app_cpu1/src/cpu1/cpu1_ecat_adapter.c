@@ -86,6 +86,8 @@ static void stop_on_sm_fault(AmpTiming *timing, int running)
 void cpu1_ecat_task(void *argument)
 {
     (void)argument;
+    /* ARM_CA9 with configUSE_TASK_FPU_SUPPORT=1 opts in per task. */
+    portTASK_USES_FLOATING_POINT();
     volatile AmpShared *shared = amp_shared();
     volatile AmpSlot *slot = &shared->cpu[1];
     slot->session = 0U;
