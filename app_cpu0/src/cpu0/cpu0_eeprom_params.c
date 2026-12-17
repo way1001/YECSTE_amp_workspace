@@ -302,6 +302,19 @@ int cpu0_eeprom_load(void)
     if (!param_mutex) return XST_FAILURE;
     for (unsigned i = 0; i < CPU0_MODBUS_PARAM_COUNT; ++i)
         if (!targetVariables[i]) return XST_FAILURE;
+#if CPU0_EEPROM_FORCE_DEFAULTS
+#if CPU0_EEPROM_JOURNAL
+    _Static_assert((unsigned)J_A == BOOT_SLOTS && J_B + J_SLOT == BOOT_END &&
+                   J_A + J_SLOT == J_B, "factory journal layout");
+#endif
+    xil_printf("[EEPROM] FORCE FACTORY DEFAULTS enabled: resetting 72 parameters and A/B\r\n");
+    const char *failure = boot_force_defaults(image);
+    if (failure) {
+        xil_printf("[EEPROM] Factory reset failed: %s\r\n", failure);
+        return XST_FAILURE;
+    }
+    xil_printf("[EEPROM] Factory defaults verified, flag=0xF4\r\n");
+#endif
 #if CPU0_EEPROM_JOURNAL
     int recovered = j_boot_scan();
 #if CPU0_EEPROM_LOG

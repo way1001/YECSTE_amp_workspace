@@ -37,6 +37,56 @@ static uint8_t boot_default_byte(unsigned pos)
 }
 
 static uint8_t boot_initial_flag, boot_provisioned;
+static const char *boot_write_defaults(uint8_t *image, unsigned prefix, uint8_t *second)
+{
+    uint8_t check;
+    for (unsigned pos = 0; pos < BOOT_BYTES; pos += PAGE_SIZE) {
+        unsigned n = BOOT_BYTES - pos;
+        if (n > PAGE_SIZE) n = PAGE_SIZE;
+        if (pos + n <= prefix) continue;
+        unsigned address = BOOT_BASE + pos;
+        uint8_t packet[2 + PAGE_SIZE] = {address >> 8, (uint8_t)address};
+        for (unsigned i = 0; i < n; ++i)
+            packet[2 + i] = boot_default_byte(pos + i);
+        if (EepromWriteData(packet, n + 2) != XST_SUCCESS)
+            return "default write failed";
+    }
+    if (!boot_read(&check, image) || check != BOOT_PENDING)
+        return "pending readback failed";
+    for (unsigned i = 0; i < BOOT_BYTES; ++i)
+        if (image[i] != boot_default_byte(i)) return "default mismatch";
+    if (!boot_mark(BOOT_READY) || !boot_read(&check, second) ||
+        check != BOOT_READY || memcmp(image, second, BOOT_BYTES))
+        return "commit verification failed";
+    boot_provisioned = 1;
+    return NULL;
+}
+
+#if CPU0_EEPROM_FORCE_DEFAULTS
+enum { BOOT_SLOTS = 0x1e00, BOOT_END = 0x2000 };
+static const char *boot_force_defaults(uint8_t *image)
+{
+    uint8_t second[BOOT_BYTES], packet[2 + PAGE_SIZE], flag[2];
+    /* Mark before changing slots so interrupted resets cannot load mixed data. */
+    if (!boot_mark(BOOT_PENDING) ||
+        EepromReadData(BOOT_FLAG_ADDR, flag, 2) != XST_SUCCESS ||
+        flag[0] != BOOT_PENDING) return "factory pending mark failed";
+    memset(packet + 2, 0xff, PAGE_SIZE);
+    for (unsigned addr = BOOT_SLOTS; addr < BOOT_END; addr += PAGE_SIZE) {
+        packet[0] = addr >> 8;
+        packet[1] = (uint8_t)addr;
+        if (EepromReadData(addr, second, PAGE_SIZE) != XST_SUCCESS)
+            return "factory slot read failed";
+        if (!memcmp(second, packet + 2, PAGE_SIZE)) continue;
+        if (EepromWriteData(packet, sizeof(packet)) != XST_SUCCESS ||
+            EepromReadData(addr, second, PAGE_SIZE) != XST_SUCCESS ||
+            memcmp(second, packet + 2, PAGE_SIZE))
+            return "factory slot erase failed";
+    }
+    return boot_write_defaults(image, 0, second);
+}
+#endif
+
 static const char *boot_load_image(uint8_t *image)
 {
     uint8_t flag, check, second[BOOT_BYTES];
@@ -57,26 +107,7 @@ static const char *boot_load_image(uint8_t *image)
         if (end != BOOT_BYTES) return "partial image differs from defaults";
         if (flag == BOOT_EMPTY && !boot_mark(BOOT_PENDING))
             return "cannot mark pending";
-        for (unsigned pos = 0; pos < BOOT_BYTES; pos += PAGE_SIZE) {
-            unsigned n = BOOT_BYTES - pos;
-            if (n > PAGE_SIZE) n = PAGE_SIZE;
-            if (pos + n <= prefix) continue;
-            unsigned address = BOOT_BASE + pos;
-            uint8_t packet[2 + PAGE_SIZE] = {address >> 8, (uint8_t)address};
-            for (unsigned i = 0; i < n; ++i)
-                packet[2 + i] = boot_default_byte(pos + i);
-            if (EepromWriteData(packet, n + 2) != XST_SUCCESS)
-                return "default write failed";
-        }
-        if (!boot_read(&check, image) || check != BOOT_PENDING)
-            return "pending readback failed";
-        for (unsigned i = 0; i < BOOT_BYTES; ++i)
-            if (image[i] != boot_default_byte(i)) return "default mismatch";
-        if (!boot_mark(BOOT_READY) || !boot_read(&check, second) ||
-            check != BOOT_READY || memcmp(image, second, BOOT_BYTES))
-            return "commit verification failed";
-        boot_provisioned = 1;
-        return NULL;
+        return boot_write_defaults(image, prefix, second);
     }
 
     /* Older AMP firmware may have populated all words without setting F4. */

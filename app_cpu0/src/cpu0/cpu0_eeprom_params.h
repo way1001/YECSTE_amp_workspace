@@ -6,6 +6,11 @@
 #define CPU0_EEPROM_JOURNAL 1
 #endif
 
+/* Factory use only. 1 replaces all 72 words and both slots on EVERY boot. */
+#ifndef CPU0_EEPROM_FORCE_DEFAULTS
+#define CPU0_EEPROM_FORCE_DEFAULTS 0
+#endif
+
 /* EEPROM address mapping for these mechanical parameters is pending. */
 #define CPU0_FIXED_ROLLERS_TRATIO 0U
 #define CPU0_FIXED_ROLLERS_DIAMETER 0U
