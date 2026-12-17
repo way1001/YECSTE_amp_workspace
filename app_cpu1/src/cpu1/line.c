@@ -60,7 +60,9 @@ int GpioIntrExample(XGpioPs *Gpio, UINTPTR BaseAddress)
 		return XST_FAILURE;
 	}
 	
-	XGpioPs_CfgInitialize(Gpio, ConfigPtr, ConfigPtr->BaseAddr);
+	Status = XGpioPs_CfgInitialize(Gpio, ConfigPtr, ConfigPtr->BaseAddr);
+	if (Status != XST_SUCCESS)
+		return XST_FAILURE;
 
 	/* Run a self-test on the GPIO device. */
 	Status = XGpioPs_SelfTest(Gpio);

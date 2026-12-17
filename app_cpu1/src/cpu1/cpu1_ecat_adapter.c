@@ -12,14 +12,14 @@
 #include "ax58100hw.h"
 #include "esc.h"
 #include "ecatslv.h"
+#include "line.h"
 #include <stdint.h>
 
-/* CPU1 EtherCAT adapter boundary. Real SSC symbols are linked in the next step. */
-extern unsigned short MainInit(void) __attribute__((weak));
-extern void MainLoop(void) __attribute__((weak));
-extern int LINE_Init(void) __attribute__((weak));
-extern unsigned char HW_Init(void) __attribute__((weak));
-extern void HW_StartInterrupts(void) __attribute__((weak));
+/* Missing production entry points must fail the link. */
+extern unsigned short MainInit(void);
+extern void MainLoop(void);
+extern unsigned char HW_Init(void);
+extern void HW_StartInterrupts(void);
 extern volatile PositionFIFO *g_pPositionFIFO;
 extern u16 DeadZoneLength;
 extern Cpu1AlarmState g_alarm_status;
@@ -62,21 +62,9 @@ void cpu1_ecat_task(void *argument)
     timing.period_min_us = UINT32_MAX;
     uint32_t status_sequence = 0U;
 
-    if (LINE_Init) {
-        init_status |= (uint32_t)LINE_Init();
-    }
-    if (HW_Init) {
-        init_status |= (uint32_t)HW_Init();
-    }
-    if (MainInit) {
-        init_status |= ((uint32_t)MainInit() << 8);
-    }
-    if (HW_StartInterrupts) {
-        HW_StartInterrupts();
-    }
-    if (init_status != 0U)
-        xil_printf("[CPU1 ECAT] init failed: 0x%x\r\n", (unsigned)init_status);
-    slot->ecat_init = init_status == 0U ? AMP_MAGIC : init_status;
+    slot->ecat_init = 0U;
+    *cpu1_status_guard() = 0U;
+    amp_barrier();
     slot->ecat_cycles = 0U;
     slot->ecat_last_us = 0U;
     slot->ecat_max_us = 0U;
@@ -105,8 +93,36 @@ void cpu1_ecat_task(void *argument)
     status->applied_state_quantity = 0U;
     status->ecat_cycles = 0U;
     status->ecat_max_us = 0U;
-    *cpu1_status_guard() = 0U;
-    amp_barrier();
+    /* Keep the snapshot invalid until the first complete control cycle. */
+    const char *stage = "LINE";
+    init_status = (uint32_t)LINE_Init();
+    if (init_status == 0U) {
+        stage = "HW";
+        init_status = (uint32_t)HW_Init();
+    }
+    if (init_status == 0U) {
+        /* AX58100 has eight SyncManagers. Reject invalid PDI data before SSC. */
+        UINT16 info = 0U;
+        HW_EscReadWord(info, ESC_COMM_INFO_OFFSET);
+        stage = "SM_COUNT";
+        if (((SWAPWORD(info) & ESC_SM_CHANNELS_MASK) >> ESC_SM_CHANNELS_SHIFT) != 8U)
+            init_status = 0x10000U | (uint32_t)info;
+    }
+    if (init_status == 0U) {
+        stage = "SSC";
+        init_status = (uint32_t)MainInit() << 8;
+    }
+    if (init_status != 0U) {
+        slot->ecat_init = init_status;
+        amp_barrier();
+        xil_printf("[CPU1 ECAT] init failed stage=%s code=0x%x, task suspended\r\n",
+                   stage, (unsigned)init_status);
+        for (;;)
+            vTaskSuspend(NULL);
+    }
+    HW_StartInterrupts();
+    slot->ecat_init = AMP_MAGIC;
+    status->ecat_state = AMP_MAGIC;
     amp_barrier();
 
     TickType_t last = xTaskGetTickCount();
@@ -135,9 +151,7 @@ void cpu1_ecat_task(void *argument)
             timing.session = session;
             slot->session = session; /* Published under the status guard. */
         }
-        if (MainLoop) {
-            MainLoop();
-        }
+        MainLoop();
         UINT16 al_status = 0U;
         UINT16 al_status_code = 0U;
         HW_EscReadWord(al_status, ESC_AL_STATUS_OFFSET);
