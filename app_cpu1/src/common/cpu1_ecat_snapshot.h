@@ -106,6 +106,20 @@ typedef struct {
 
 _Static_assert(sizeof(Cpu1EcatSnapshot) == 304, "snapshot ABI");
 
+/* CPU1 writes under the existing status guard. Keep the control ABI unchanged. */
+#define CPU1_AL_HISTORY 8U
+#define CPU1_AL_BASE (AMP_SHARED_BASE + 0x200U)
+typedef struct {
+    uint32_t session, count, events[CPU1_AL_HISTORY];
+} Cpu1AlHistory;
+_Static_assert(CPU1_STATUS_BASE + sizeof(Cpu1ControlStatus) <= CPU1_AL_BASE &&
+               CPU1_AL_BASE + sizeof(Cpu1AlHistory) <= AMP_SHARED_BASE + 0x300U,
+               "AL history overlaps AMP data");
+static inline volatile Cpu1AlHistory *cpu1_al_history(void)
+{
+    return (volatile Cpu1AlHistory *)(uintptr_t)CPU1_AL_BASE;
+}
+
 static inline void cpu1_snapshot_write_begin(volatile uint32_t *guard, uint32_t sequence)
 {
     *guard = (sequence << 1U) | 1U;

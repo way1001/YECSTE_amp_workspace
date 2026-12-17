@@ -103,6 +103,7 @@ void cpu1_ecat_task(void *argument)
     int have_start = 0;
     timing.period_min_us = UINT32_MAX;
     uint32_t status_sequence = 0U;
+    uint32_t al_count = 0U, last_al = 0U;
 
     slot->ecat_init = 0U;
     *cpu1_status_guard() = 0U;
@@ -191,6 +192,7 @@ void cpu1_ecat_task(void *argument)
         amp_barrier();
         uint32_t applied = cpu1_params_sync();
         if (applied && session != timing.session) {
+            al_count = 0U;
             timing.session = session;
             slot->session = session; /* Published under the status guard. */
         }
@@ -204,6 +206,14 @@ void cpu1_ecat_task(void *argument)
         al_status_code = SWAPWORD(al_status_code);
         status->ecat_state = al_status;
         g_cpu1_al_status_code = al_status_code;
+        uint32_t event = ((uint32_t)al_status_code << 16) | al_status;
+        if (!al_count || event != last_al) {
+            volatile Cpu1AlHistory *history = cpu1_al_history();
+            history->session = timing.session;
+            history->events[al_count % CPU1_AL_HISTORY] = event;
+            history->count = ++al_count;
+            last_al = event;
+        }
         slot->ecat_stage = 2U;
         uint16_t desired_deadzone = g_cpu1_trial_deadzone_mm != 0U ?
             (uint16_t)g_cpu1_trial_deadzone_mm : DeadZoneLength;

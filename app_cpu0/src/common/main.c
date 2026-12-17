@@ -114,8 +114,107 @@ static void report_fifo_once(void)
                (unsigned)status.version, (unsigned)status.sequence, (unsigned)status.active_deadzone_mm);
 }
 
+static const char *al_error_name(unsigned code)
+{
+    /* SSC V5.13 ecatslv.h. Always print the raw code, including vendor codes. */
+    switch (code) {
+    case 0x01: return "Unspecified error";
+    case 0x06: return "Firmware/SII mismatch";
+    case 0x11: return "Invalid state transition";
+    case 0x16: return "Invalid PREOP mailbox configuration";
+    case 0x17: return "Invalid SM configuration";
+    case 0x18: return "No valid inputs";
+    case 0x19: return "No valid outputs";
+    case 0x1a: return "Synchronization error";
+    case 0x1b: return "SM watchdog";
+    case 0x1c: return "Invalid SM types";
+    case 0x1d: return "Invalid output configuration";
+    case 0x1e: return "Invalid input configuration";
+    case 0x1f: return "Invalid watchdog configuration";
+    case 0x24: return "Invalid input mapping";
+    case 0x25: return "Invalid output mapping";
+    case 0x2e: return "Cycle time too short";
+    case 0x30: return "Invalid DC sync configuration";
+    case 0x32: return "DC PLL error";
+    case 0x34: return "DC sync timeout";
+    case 0x35: return "Invalid DC sync cycle";
+    case 0x36: return "Invalid SYNC0 cycle";
+    case 0x37: return "Invalid SYNC1 cycle";
+    default: return "See SSC AL status code";
+    }
+}
+
+static void report_al_changes(void)
+{
+    /* Heartbeat runs every 100 ms. Bound UART traffic even for alternating
+       error/ack events. A quiet half second ends the burst early. */
+    static uint32_t session, seen, printed[CPU1_AL_HISTORY];
+    static unsigned used, suppressed, missed, age, quiet;
+    uint32_t guard = *cpu1_status_guard();
+    if (!guard || (guard & 1U)) return;
+    amp_barrier();
+    Cpu1AlHistory h = *cpu1_al_history();
+    uint32_t echo = amp_shared()->cpu[1].session;
+    amp_barrier();
+    if (!cpu1_snapshot_guard_valid(guard, *cpu1_status_guard()) ||
+        !cpu0_session_matches(echo) || h.session != echo) return;
+    if (session != echo || seen > h.count) {
+        session = echo;
+        seen = 0;
+        used = suppressed = missed = age = quiet = 0;
+    }
+    if (seen != h.count) quiet = 0;
+    else if (!used) return;
+    else ++quiet;
+    if (h.count - seen > CPU1_AL_HISTORY) {
+        missed += h.count - seen - CPU1_AL_HISTORY;
+        seen = h.count - CPU1_AL_HISTORY;
+    }
+    while (seen < h.count) {
+        uint32_t event = h.events[seen++ % CPU1_AL_HISTORY];
+        unsigned i = 0;
+        while (i < used && printed[i] != event) ++i;
+        if (i < used || used == CPU1_AL_HISTORY) {
+            ++suppressed;
+            continue;
+        }
+        printed[used++] = event;
+        unsigned state = event & 0xffffU, code = event >> 16;
+        const char *name;
+        switch (state & 15U) {
+        case 1: name = "INIT"; break;
+        case 2: name = "PREOP"; break;
+        case 3: name = "BOOT"; break;
+        case 4: name = "SAFEOP"; break;
+        case 8: name = "OP"; break;
+        default: name = "UNKNOWN"; break;
+        }
+        xil_printf("[ECAT STATE] %s state=0x%02x error=%u code=0x%04x %s\r\n",
+                   name, state, (state >> 4) & 1U, code, code ? al_error_name(code) : "");
+    }
+    if (++age >= 100U || quiet >= 5U) {
+        if (suppressed || missed) {
+            uint32_t latest = h.events[(seen - 1U) % CPU1_AL_HISTORY];
+            xil_printf("[ECAT SUMMARY] suppressed=%u missed=%u last=0x%02x code=0x%04x\r\n",
+                       suppressed, missed, (unsigned)(latest & 0xffffU), (unsigned)(latest >> 16));
+        }
+        used = suppressed = missed = age = quiet = 0;
+    }
+}
+
+#ifndef CPU0_ECAT_VERBOSE
+#define CPU0_ECAT_VERBOSE 0
+#endif
+
 static void report_bridge(void)
 {
+    if (!CPU0_ECAT_VERBOSE) {
+        static unsigned waits;
+        if (waits++ % 6U == 0U)
+            xil_printf("[AMP] waiting for valid CPU1 timing, heartbeat=%u\r\n",
+                       (unsigned)g_peer_heartbeat);
+        return;
+    }
     taskENTER_CRITICAL();
     Cpu0BridgeDiag d = cpu0_bridge_diag;
     uint32_t phy_start = cpu0_phy_start, phy_end = cpu0_phy_end;
@@ -205,15 +304,36 @@ static void report_timing(void)
     report_fifo_once();
 
     uint32_t peak = g_bridge_fail_peak;
+    static uint32_t last_cycles;
+    static int stalled;
+    int stopped = previous.version && last_cycles == t.cycles;
+    last_cycles = t.cycles;
     int changed = t.overruns != previous.overruns ||
+                  stopped != stalled || t.cycles < previous.cycles ||
+                  t.profile.fifo_missing_ticks != previous.profile.fifo_missing_ticks ||
+                  t.profile.fifo_gap_count != previous.profile.fifo_gap_count ||
                   t.recover_cycle != previous.recover_cycle ||
                   t.short_periods != previous.short_periods ||
                   t.long_periods != previous.long_periods ||
                   t.command_seen != previous.command_seen ||
                   t.command_stale != previous.command_stale ||
                   (peak >= 100U && peak != last_peak);
+    stalled = stopped;
     if (previous.version && !changed && ++quiet < 6U) return;
     quiet = 0U;
+    if (!CPU0_ECAT_VERBOSE) {
+        xil_printf("[ECAT] cycles=%u pdo=%u period_us=%u..%u max_us=%u over=%u stale=%u fifo_out=%u gaps=%u missing=%u bridge_peak=%u%s\r\n",
+                   (unsigned)t.cycles, (unsigned)t.pdo_maps,
+                   (unsigned)(t.run_min_period_us == UINT32_MAX ? 0U : t.run_min_period_us),
+                   (unsigned)t.run_max_period_us, (unsigned)t.run_max_us,
+                   (unsigned)t.overruns, (unsigned)t.command_stale,
+                   (unsigned)t.profile.fifo_outputs, (unsigned)t.profile.fifo_gap_count,
+                   (unsigned)t.profile.fifo_missing_ticks, (unsigned)peak,
+                   stopped ? " NO CYCLE PROGRESS" : "");
+        previous = t;
+        last_peak = peak;
+        return;
+    }
     if (!previous.version || t.command_seen != previous.command_seen ||
         t.cycles < previous.cycles) {
         xil_printf("[ECAT BOOT] n=%u first_us=%u exec_max_us=%u period_us=%u..%u\r\n",
@@ -328,11 +448,13 @@ static void heartbeat_task(void *arg)
         }
 #if AMP_CPU_ID == 0
         cpu0_trace_drain();
+        report_al_changes();
 #if CPU0_MB_STARTUP_TRACE
         if (g_local_heartbeat % 10U == 0U) cpu0_mb_startup_report();
 #endif
         if ((g_local_heartbeat % 100U) == 0U) {
-            xil_printf("[AMP CPU0] heartbeat=%u CPU1=%u\r\n", (unsigned)g_local_heartbeat, (unsigned)g_peer_heartbeat);
+            if (CPU0_ECAT_VERBOSE)
+                xil_printf("[AMP CPU0] heartbeat=%u CPU1=%u\r\n", (unsigned)g_local_heartbeat, (unsigned)g_peer_heartbeat);
             cpu0_spectrum_report_fault();
             cpu0_rt_report_fault();
             report_timing();
