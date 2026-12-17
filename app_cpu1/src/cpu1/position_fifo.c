@@ -88,28 +88,29 @@ PositionFIFO *initPositionFIFO(int capacity, float deadzoneLength_mm,
     return &g_static_queue;
   }
 
+  if (capacity <= 0 || !isfinite(deadzoneLength_mm) || deadzoneLength_mm <= 0.0f)
+    return NULL;
   if (capacity > STATIC_QUEUE_CAPACITY) {
     capacity = STATIC_QUEUE_CAPACITY;
   }
+
+  if (!isfinite(targetInterval_mm) || targetInterval_mm <= 0.0f) {
+    targetInterval_mm = TARGET_POSITION_INTERVAL_MM;
+  }
+  if (deadzoneLength_mm / targetInterval_mm > capacity ||
+      deadzoneLength_mm / targetInterval_mm < 0.5f)
+    return NULL;
 
   memset(&g_static_queue, 0, sizeof(PositionFIFO));
   memset(g_static_buffer, 0, sizeof(g_static_buffer));
 
   g_static_queue.buffer = g_static_buffer;
-  g_static_queue.capacity = STATIC_QUEUE_CAPACITY;
+  g_static_queue.capacity = capacity;
   g_static_queue.deadzoneLength_mm = deadzoneLength_mm;
-  if (targetInterval_mm <= 0.0f) {
-    targetInterval_mm = TARGET_POSITION_INTERVAL_MM;
-  }
   g_static_queue.targetInterval_mm = targetInterval_mm;
 
-  // g_static_queue.targetQueueLength = (int)deadzoneLength_mm;
-  // 正确：死区距离 ÷ 单个点代表距离 = 真正需要预存的点数
-  g_static_queue.targetQueueLength =
-      float_round(deadzoneLength_mm / targetInterval_mm);
-  if (g_static_queue.targetQueueLength > capacity) {
-    g_static_queue.targetQueueLength = capacity;
-  }
+  if (!setDeadzoneLength(&g_static_queue, deadzoneLength_mm)) return NULL;
+  g_static_queue.targetQueueLength = (int)g_static_queue.requestedPoints;
 
   g_static_queue.inputAccumulator = 0.0f;
   g_static_queue.cumulativePos_mm = 0.0f;
@@ -266,14 +267,13 @@ float getCurrentSpeed(volatile PositionFIFO *queue) {
   return queue ? queue->currentSpeed_rpm : 0;
 }
 double getRemainingDeadzone(volatile PositionFIFO *queue) {
-  if (!queue || queue->deadzonePassed)
-    return 0;
-  float remaining = queue->deadzoneLength_mm -
-                    (queue->cumulativePos_mm - queue->deadzoneStartPos_mm);
-  return remaining > 0 ? remaining : 0;
+  if (!queue) return 0;
+  int diff = (int)queue->requestedPoints - queue->count;
+  return (diff < 0 ? -diff : diff) * queue->targetInterval_mm;
 }
 bool isDeadzonePassed(volatile PositionFIFO *queue) {
-  return queue ? queue->deadzonePassed : false;
+  return queue && queue->requestedPoints == (uint32_t)queue->targetQueueLength &&
+         queue->deadzonePassed;
 }
 double getAverageLag(volatile PositionFIFO *queue) {
   if (!queue || queue->totalOutputs == 0)
@@ -285,11 +285,11 @@ DeadzoneStatus getDeadzoneStatus(volatile PositionFIFO *queue) {
   DeadzoneStatus status = {0};
   if (!queue)
     return status;
-  status.passed = queue->deadzonePassed;
+  status.passed = isDeadzonePassed(queue);
   status.startPos_mm = queue->deadzoneStartPos_mm;
   status.endPos_mm = queue->deadzoneStartPos_mm + queue->deadzoneLength_mm;
   status.moved_mm = queue->cumulativePos_mm - queue->deadzoneStartPos_mm;
-  status.remaining_mm = status.endPos_mm - queue->cumulativePos_mm;
+  status.remaining_mm = getRemainingDeadzone(queue);
   status.currentPoints = queue->totalPositionSamples;
   status.targetPoints = queue->targetQueueLength;
   return status;
@@ -337,10 +337,8 @@ void resetDeadzone(volatile PositionFIFO *queue) {
   queue->currentSpeed_rpm = 0;
   queue->currentSpeed_mm_s = 0.0f;
 
-  queue->targetQueueLength =
-      float_round(queue->deadzoneLength_mm / queue->targetInterval_mm);
-  if (queue->targetQueueLength > queue->capacity)
-    queue->targetQueueLength = queue->capacity;
+  queue->targetQueueLength = (int)queue->requestedPoints;
+  queue->deadzoneLength_mm = queue->targetQueueLength * queue->targetInterval_mm;
 
   clearQueue(queue);
   taskEXIT_CRITICAL();
@@ -352,6 +350,9 @@ void clearQueue(volatile PositionFIFO *queue) {
   queue->head = 0;
   queue->tail = 0;
   queue->count = 0;
+  queue->deadzonePassed = false;
+  queue->settledPoints = 0U;
+  queue->growHold = false;
   queue->output_window_next = 0U;
   queue->output_window_count = 0U;
   queue->intervalBuffer.active = false;
@@ -513,6 +514,23 @@ static int16_t correct_voltage_by_speed(int16_t raw_voltage, float cur_speed) {
   return corrected;
 }
 
+static inline void fifo_take_point(volatile PositionFIFO *queue, double true_logical) {
+  queue->output_window[queue->output_window_next] =
+      queue->buffer[queue->tail].voltage;
+  queue->output_window_next =
+      (queue->output_window_next + 1U) % FIFO_OUTPUT_WINDOW_POINTS;
+  if (queue->output_window_count < FIFO_OUTPUT_WINDOW_POINTS)
+    queue->output_window_count++;
+  double point_pos = queue->buffer[queue->tail].position_mm;
+  double lag = true_logical - point_pos;
+  queue->totalLagSum += lag;
+  if (fabs(lag) > queue->maxLag_mm)
+    queue->maxLag_mm = fabs(lag);
+  queue->tail = (queue->tail + 1) % queue->capacity;
+  queue->count--;
+  queue->totalOutputs++;
+}
+
 bool process1msAndOutput(volatile PositionFIFO *queue, int16_t current_voltage,
                          uint32_t dt_us, float servo_speed_rpm,
                          int16_t *output_voltage, uint32_t elapsed_us) {
@@ -614,13 +632,41 @@ bool process1msAndOutput(volatile PositionFIFO *queue, int16_t current_voltage,
   int points_to_input = (int)queue->inputAccumulator;
   queue->inputAccumulator -= points_to_input;
 
+  if (points_to_input <= 0)
+    return false;
+
+  // Only the control cycle changes ring indices. Sample one request per frame.
+  const int target = (int)queue->requestedPoints;
+  if (target != queue->targetQueueLength) {
+    queue->targetQueueLength = target;
+    queue->deadzonePassed = false;
+    queue->settledPoints = 0U;
+    queue->growHold = false;
+  }
+  const double true_logical = frame_end_abs - queue->logical_origin_mm;
+  int keep = target;
+  int emitted = 0;
+  if (queue->count > target) {
+    // Shorten by one extra point per moving frame, never discard history.
+    fifo_take_point(queue, true_logical);
+    ++emitted;
+    keep = queue->count;
+  } else if (queue->count < target && queue->output_window_count != 0U) {
+    // Alternate hold and delivery when only one point arrives per frame.
+    bool grow = points_to_input > 1 || !queue->growHold;
+    queue->growHold = grow;
+    keep = queue->count + (grow ? 1 : 0);
+  }
+
   for (int i = 0; i < points_to_input; i++) {
-    queue->cumulativePos_mm += 1.0;
-    if (queue->count >= queue->capacity) {
-      queue->tail = (queue->tail + 1) % queue->capacity;
-      queue->count--;
-      queue->overflowCount++;
+    // Consume before overwrite even at a delay of exactly 2000 points.
+    if (queue->count >= keep) {
+      fifo_take_point(queue, true_logical);
+      ++emitted;
+      if (keep == target && queue->settledPoints < FIFO_OUTPUT_WINDOW_POINTS)
+        ++queue->settledPoints;
     }
+    queue->cumulativePos_mm += 1.0;
     int idx = queue->head;
     queue->buffer[idx].voltage = corrected_voltage;
     queue->buffer[idx].voltage_raw = current_voltage;
@@ -631,32 +677,10 @@ bool process1msAndOutput(volatile PositionFIFO *queue, int16_t current_voltage,
     queue->totalPositionSamples++;
   }
 
-  if (!queue->deadzonePassed) {
-    if (queue->count < queue->targetQueueLength)
-      return false;
-    queue->deadzonePassed = true;
-  }
-
-  int points_to_output = queue->count - queue->targetQueueLength;
-  if (points_to_output <= 0)
+  queue->deadzoneLength_mm =
+      (queue->output_window_count ? queue->count : target) * queue->targetInterval_mm;
+  if (!emitted)
     return false;
-  const double true_logical = frame_end_abs - queue->logical_origin_mm;
-  for (int i = 0; i < points_to_output; i++) {
-    queue->output_window[queue->output_window_next] =
-        queue->buffer[queue->tail].voltage;
-    queue->output_window_next =
-        (queue->output_window_next + 1U) % FIFO_OUTPUT_WINDOW_POINTS;
-    if (queue->output_window_count < FIFO_OUTPUT_WINDOW_POINTS)
-      queue->output_window_count++;
-    double point_pos = queue->buffer[queue->tail].position_mm;
-    double lag = true_logical - point_pos;
-    queue->totalLagSum += lag;
-    if (fabs(lag) > queue->maxLag_mm)
-      queue->maxLag_mm = fabs(lag);
-    queue->tail = (queue->tail + 1) % queue->capacity;
-    queue->count--;
-    queue->totalOutputs++;
-  }
   unsigned count = queue->output_window_count;
   unsigned oldest = (queue->output_window_next + FIFO_OUTPUT_WINDOW_POINTS -
                      count) % FIFO_OUTPUT_WINDOW_POINTS;
@@ -669,15 +693,17 @@ bool process1msAndOutput(volatile PositionFIFO *queue, int16_t current_voltage,
     weight_sum += weight;
   }
   *output_voltage = (int16_t)(weighted_sum / weight_sum);
+  // Only a complete window at the requested delay may start CV measurement.
+  queue->deadzonePassed = queue->settledPoints == FIFO_OUTPUT_WINDOW_POINTS;
   return true;
 }
-// 动态设置死区长度（单位：mm）
-void setDeadzoneLength(volatile PositionFIFO *queue, float new_length_mm) {
-  if (!queue)
-    return;
-  queue->deadzoneLength_mm = new_length_mm;
-  // resetDeadzone 内部会重新计算 targetQueueLength 并重置队列状态
-  resetDeadzone(queue);
+
+bool setDeadzoneLength(volatile PositionFIFO *queue, float new_length_mm) {
+  if (!queue || !(queue->targetInterval_mm > 0.0f))
+    return false;
+  float points = new_length_mm / queue->targetInterval_mm;
+  if (!(points >= 0.5f && points <= queue->capacity))
+    return false;
+  queue->requestedPoints = (uint32_t)(points + 0.5f);
+  return true;
 }
-
-

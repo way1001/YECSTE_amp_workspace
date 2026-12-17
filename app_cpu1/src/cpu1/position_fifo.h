@@ -98,7 +98,7 @@ typedef struct {
 
   float targetInterval_mm;
 
-  volatile float inputAccumulator;
+  volatile double inputAccumulator; // Match encoder delta precision across frames.
   volatile float outputAccumulator;
 
   uint32_t dmaInterval_us;
@@ -110,6 +110,10 @@ typedef struct {
   } intervalBuffer;
 
   bool deadzonePassed;
+  /* The task posts one aligned word. Only the sample path changes the ring. */
+  uint32_t requestedPoints;
+  uint8_t settledPoints;
+  bool growHold;
   double deadzoneStartPos_mm;
 
   uint32_t totalRawSamples;
@@ -156,5 +160,5 @@ float getQueueFillRate(volatile PositionFIFO *queue);
 bool process1msAndOutput(volatile PositionFIFO *queue, int16_t current_voltage,
                          uint32_t dt_us, float servo_speed_rpm,
                          int16_t *output_voltage, uint32_t elapsed_us);
-void setDeadzoneLength(volatile PositionFIFO *queue, float new_length_mm);
+bool setDeadzoneLength(volatile PositionFIFO *queue, float new_length_mm);
 #endif

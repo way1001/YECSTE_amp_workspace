@@ -214,8 +214,8 @@ void cpu1_ecat_task(void *argument)
             if (g_pPositionFIFO != NULL) applied_deadzone = desired_deadzone;
         } else if (g_pPositionFIFO != NULL && desired_deadzone > 0U &&
                    desired_deadzone != applied_deadzone) {
-            setDeadzoneLength(g_pPositionFIFO, (float)desired_deadzone);
-            applied_deadzone = desired_deadzone;
+            if (setDeadzoneLength(g_pPositionFIFO, (float)desired_deadzone))
+                applied_deadzone = desired_deadzone;
         }
         status->active_deadzone_mm = g_pPositionFIFO != NULL ? applied_deadzone : 0U;
         status->fifo_deadzone_passed = isDeadzonePassed(g_pPositionFIFO);
